@@ -908,6 +908,25 @@ class TitanImeService : InputMethodService() {
         expandedIndex = candidates.indexOfFirst { it.id == CandidatePresentation.focusedId(output) }.coerceAtLeast(0)
         panel = "candidates"; renderPanel(); refreshStrip(updateVisibility = false)
     }
+    private fun openCandidates(step: CandidateStep) {
+        if (directField || preedit.isEmpty()) return
+        val candidates = CandidatePresentation.expanded(output)
+        if (candidates.size < 2) return
+        val raw = if (preedit.isNotEmpty()) rawRomaji.candidate else null
+        val total = CandidateNavigationPolicy.count(candidates.size, raw != null)
+        val focused = candidates.indexOfFirst { it.id == CandidatePresentation.focusedId(output) }
+            .takeIf { it >= 0 }
+        voice.cancel()
+        expandedIndex = CandidateNavigationPolicy.openIndex(focused, step, total)
+        panel = "candidates"; renderPanel(); refreshStrip(updateVisibility = false)
+    }
+    private fun kanaConversionKey(conversion: KanaConversion): MozcKey.SpecialKey = when (conversion) {
+        KanaConversion.HIRAGANA -> MozcKey.SpecialKey.F6
+        KanaConversion.FULLWIDTH_KATAKANA -> MozcKey.SpecialKey.F7
+        KanaConversion.HALFWIDTH_KATAKANA -> MozcKey.SpecialKey.F8
+        KanaConversion.FULLWIDTH_ROMAJI -> MozcKey.SpecialKey.F9
+        KanaConversion.HALFWIDTH_ROMAJI -> MozcKey.SpecialKey.F10
+    }
     private fun submitExpanded(index: Int, explicitCommit: Boolean = false) {
         if (directField) return
         val native = CandidatePresentation.expanded(output)
@@ -1128,14 +1147,13 @@ class TitanImeService : InputMethodService() {
         }
         if (panel == "candidates") {
             val alternative = preferences.segments == "jk" && output.preedit.hasHighlightedPosition()
-            val previous = if (alternative) KeyEvent.KEYCODE_H else KeyEvent.KEYCODE_K
-            val next = if (alternative) KeyEvent.KEYCODE_L else KeyEvent.KEYCODE_J
-            val count = CandidatePresentation.expanded(output).size + if (rawRomaji.candidate != null && preedit.isNotEmpty()) 1 else 0
+            val count = CandidateNavigationPolicy.count(CandidatePresentation.expanded(output).size,
+                rawRomaji.candidate != null && preedit.isNotEmpty())
             if (count == 0) { panel = ""; renderPanel(); return false }
+            val step = CandidateNavigationPolicy.step(event.keyCode, fn, event.isShiftPressed, alternative)
             when {
                 event.keyCode == KeyEvent.KEYCODE_ENTER -> { submitExpanded(expandedIndex, explicitCommit = true); return true }
-                !event.isShiftPressed && (event.keyCode == KeyEvent.KEYCODE_DPAD_UP || fn && event.keyCode == previous) -> expandedIndex = (expandedIndex + count - 1) % count
-                !event.isShiftPressed && (event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN || fn && event.keyCode == next) -> expandedIndex = (expandedIndex + 1) % count
+                step != null -> expandedIndex = CandidateNavigationPolicy.openIndex(expandedIndex, step, count)
                 else -> return false // Space/segment operations retain native routing.
             }
             renderPanel(); return true
@@ -1413,6 +1431,22 @@ class TitanImeService : InputMethodService() {
         }
         if (keyCode == KeyEvent.KEYCODE_P && handleTwelveKey(ic, keyCode, event, fnHeld)) return true
         if (handlePanel(event, fnHeld)) return true
+        if (!directField && panel.isEmpty() && preedit.isNotEmpty() && engine != null) {
+            val conversion = KanaConversionBindings.resolve(event.keyCode, event.isShiftPressed, fnHeld,
+                event.isCtrlPressed, event.isAltPressed, event.isMetaPressed, event.isSymPressed)
+            if (conversion != null) {
+                applyOutput(ic, engine!!.key(MozcKey.newBuilder()
+                    .setSpecialKey(kanaConversionKey(conversion)).build()))
+                return true
+            }
+            val alternative = preferences.segments == "jk" && output.preedit.hasHighlightedPosition()
+            val step = CandidateNavigationPolicy.step(event.keyCode, fnHeld, event.isShiftPressed, alternative,
+                event.isCtrlPressed, event.isAltPressed, event.isMetaPressed, event.isSymPressed)
+            if (step != null && CandidatePresentation.expanded(output).size >= 2) {
+                openCandidates(step)
+                return true
+            }
+        }
         if (handleTwelveKey(ic, keyCode, event, fnHeld)) return true
         if (!directField && panel.isEmpty() && fnHeld && preferences.wordDelete && keyCode == KeyEvent.KEYCODE_DEL &&
             !event.isAltPressed && !event.isMetaPressed && !output.preedit.hasHighlightedPosition()) {

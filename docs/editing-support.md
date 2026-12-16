@@ -24,6 +24,27 @@ the IME does not approximate screen geometry or guarantee these operations in
 every editor. Right Shift remapped to Ctrl remains Ctrl. Synthetic pairs strip
 Fn and retain Ctrl/Shift; physical consumed-key lifetime accounting is unchanged.
 
+## Candidate navigation and kana conversion
+
+With a non-empty composition and at least two candidates, Fn+J (next), Fn+K
+(previous), Down or Up opens the expanded candidate panel with the selection
+moved one step from the focused candidate. When the segment profile is J/K and a
+segment is highlighted, movement switches to Fn+H/L exactly like the open panel.
+Without a composition, or with fewer than two candidates, these keys keep their
+existing cursor/editor meaning. Enter, Escape/Back, Space and segment operations
+in an open panel are unchanged. Movement wraps and counts the raw-romaji row as
+the final candidate.
+
+During composition or conversion, Sym+F (digit-6 position), Sym+Z (digit-7
+position), Sym+X (digit-8 position), Sym+C (digit-9 position) and Sym+Q
+(digit-0 position) send Mozc F6/F7/F8/F9/F10 (hiragana, fullwidth katakana,
+halfwidth katakana, fullwidth romaji, halfwidth romaji). On the Titan 2 Elite,
+the Alt digit layer is the left-hand cluster Q=0, W=1, E=2, R=3, S=4, D=5,
+F=6, Z=7, X=8, C=9; digits are delivered as Alt+letter KCM characters, not
+KEYCODE_6..0, so the chords use the matching digit positions. Sym alone is
+required and Fn, Shift, Ctrl, Alt and Meta must not be held, so segment,
+editing, and shortcut bindings keep precedence.
+
 ## Clipboard
 
 Settings → clipboard history → enable saving (off by default). New one-item text
