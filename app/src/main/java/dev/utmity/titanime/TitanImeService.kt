@@ -16,6 +16,10 @@ import org.mozc.android.inputmethod.japanese.protobuf.ProtoCommands.SessionComma
 import org.mozc.android.inputmethod.japanese.protobuf.ProtoCandidateWindow.CandidateWord
 import org.mozc.android.inputmethod.japanese.protobuf.ProtoCommands.KeyEvent as MozcKey
 
+private const val KEYBOARD_SURFACE_SOURCE = 1048584
+private const val SWIPE_TIMEOUT_MS = 250L
+private const val SWIPE_MAX_EXTRACTED = 16384
+
 /** Physical routing belongs here; Japanese composition and conversion belong to Mozc. */
 class TitanImeService : InputMethodService() {
     private val preferences by lazy { ImePreferences(this) }
@@ -47,6 +51,7 @@ class TitanImeService : InputMethodService() {
             modifierLock.clear()
             refreshStrip(updateVisibility = false)
         }
+        if (key == null || key == "swipe_enabled" || key == "swipe_sensitivity") resetSwipe()
         if (key == null || key == "swipe_probe") {
             if (!preferences.swipeProbe) probeText = ""
             refreshStrip(updateVisibility = false)
@@ -79,6 +84,20 @@ class TitanImeService : InputMethodService() {
     private var probeDownX = 0f
     private var probeDownY = 0f
     private var probeMoveCount = 0
+    // Keyboard-surface swipe state. One gesture at a time: modifiers are
+    // snapshotted when the gesture starts and fixed until ACTION_UP (or a
+    // no-input timeout, if an Up is ever lost). heldModifierKeys tracks the
+    // physical Shift/SYM keys because MotionEvent meta does not carry them.
+    private val heldModifierKeys = mutableSetOf<Int>()
+    private var swipePolicy: SwipeStepPolicy? = null
+    private var swipeRejected = false
+    private var swipeShift = false
+    private var swipeSym = false
+    private var swipeAccepted = false
+    private var swipeLastX = 0f
+    private var swipeLastY = 0f
+    private var swipeLastEventTime = 0L
+    private var swipeGeneration = -1L
     private val modifierLock = ModifierLockPolicy()
     // App-delivery route for presses whose locked meta was injected with
     // sendKeyEvent: the matching repeats and Up must follow the same route
@@ -195,6 +214,8 @@ class TitanImeService : InputMethodService() {
 
     private fun noteModifierDown(event: KeyEvent) {
         if (isTitanFn(event)) titanFnDevices.add(event.deviceId)
+        if (event.keyCode == KeyEvent.KEYCODE_SHIFT_LEFT || event.keyCode == KeyEvent.KEYCODE_SHIFT_RIGHT ||
+            event.keyCode == KeyEvent.KEYCODE_SYM) heldModifierKeys.add(event.keyCode)
         val fnHeld = event.isFunctionPressed || event.deviceId in titanFnDevices
         val modifier = modifierOf(event.keyCode)?.takeIf {
             lockEligible() && PhysicalKeyboardPolicy.isTitanKeyboard(event.device) &&
@@ -260,6 +281,7 @@ class TitanImeService : InputMethodService() {
             }
         consumedKeys.clear()
         panelDismissedKeys.clear()
+        heldModifierKeys.clear()
         carried?.let { consumedKeys[it.first] = it.second }
     }
     // Trace messages are built lazily: with logging disabled (the normal
@@ -355,6 +377,7 @@ class TitanImeService : InputMethodService() {
         probeKey("UP", keyCode, event)
         traceLifecycle { "keyUp press=${event.downTime} repeat=${event.repeatCount}" }
         if (isTitanFn(event)) titanFnDevices.remove(event.deviceId)
+        heldModifierKeys.remove(event.keyCode)
         if (modifierLock.onUp(event.lockPhysicalKey(), event.downTime, event.isCanceled))
             refreshStrip(updateVisibility = false)
         val packed = packedKey(event.deviceId, keyCode)
@@ -395,6 +418,7 @@ class TitanImeService : InputMethodService() {
         conversionPanelDismissed = false
         titanFnDevices.clear()
         modifierLock.clear()
+        resetSwipe()
         clearPressedKeys()
         // Do not enqueue a hide here: it can arrive after the next editor starts
         // and finish that editor's new composing span. The system owns teardown.
@@ -446,6 +470,7 @@ class TitanImeService : InputMethodService() {
         if (voice.active) voiceStatus = "画面が閉じられたため中止しました"
         voice.cancel()
         modifierLock.clear()
+        resetSwipe()
         imeWindowVisible = false
         inlineBatch?.cancel(); inlineBatch = null; inlineVisible = false
         autofillRow?.removeAllViews()
@@ -470,6 +495,9 @@ class TitanImeService : InputMethodService() {
         }
         override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
             probeMotion("G", event)
+            // A consumed keyboard-surface swipe must not also reach the app
+            // as OS scrolling; everything else keeps its previous route.
+            if (handleSwipeMotion(event)) return true
             return super.dispatchGenericMotionEvent(event)
         }
     }
@@ -615,6 +643,7 @@ class TitanImeService : InputMethodService() {
         conversionPanelDismissed = false
         titanFnDevices.clear()
         modifierLock.clear()
+        resetSwipe()
         clearPressedKeys()
         val type = attribute?.inputType ?: 0
         val variation = type and InputType.TYPE_MASK_VARIATION
@@ -786,6 +815,232 @@ class TitanImeService : InputMethodService() {
         if (!preferences.swipeProbe) return
         probeShow("K $action code=$keyCode scan=${event.scanCode} meta=${event.metaState}" +
             " rep=${event.repeatCount} src=${event.source} dev=${event.deviceId}")
+    }
+
+    // --- Keyboard-surface swipe cursor movement ---
+    // On-device (2026-12-17): swiping the key surface arrives here as
+    // GenericMotion ACTION_MOVE / ACTION_UP with source 1048584 (vendor
+    // source) on the physical keyboard's device, coordinates changing by
+    // about 100 units per key pitch on both axes. Plain text only: composing,
+    // candidate, panel, voice, twelve-key and direct fields keep their
+    // existing routing and the event is not consumed there.
+
+    private fun resetSwipe() {
+        swipePolicy = null
+        swipeRejected = false
+        swipeAccepted = false
+        swipeGeneration = -1L
+    }
+
+    private fun swipeEligible(): Boolean =
+        preferences.swipeEnabled && !directField && inputMode == InputMode.QWERTY &&
+            currentInputStarted && preedit.isEmpty() && panel.isEmpty() && !voice.active &&
+            !output.preedit.hasHighlightedPosition()
+
+    private fun handleSwipeMotion(event: MotionEvent): Boolean {
+        if (event.source != KEYBOARD_SURFACE_SOURCE) return false
+        val action = event.actionMasked
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            val wasActive = swipePolicy != null
+            resetSwipe()
+            return wasActive && swipeEligible()
+        }
+        if (action != MotionEvent.ACTION_MOVE && action != MotionEvent.ACTION_DOWN) return false
+        if (!swipeEligible()) {
+            resetSwipe()
+            return false
+        }
+        val timedOut = swipeLastEventTime != 0L &&
+            event.eventTime - swipeLastEventTime > SWIPE_TIMEOUT_MS
+        if (swipePolicy == null && !swipeRejected || timedOut ||
+            swipeGeneration != inputGeneration) {
+            // Gesture start (or a lost Up): snapshot modifiers and fix them
+            // for the whole gesture. Physical hold and toggle-lock both count.
+            resetSwipe()
+            swipeShift = KeyEvent.KEYCODE_SHIFT_LEFT in heldModifierKeys ||
+                KeyEvent.KEYCODE_SHIFT_RIGHT in heldModifierKeys ||
+                event.metaState and (KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON or
+                    KeyEvent.META_SHIFT_RIGHT_ON) != 0 ||
+                modifierLock.isLocked(ModifierLockPolicy.Modifier.SHIFT)
+            swipeSym = KeyEvent.KEYCODE_SYM in heldModifierKeys ||
+                event.metaState and KeyEvent.META_SYM_ON != 0 ||
+                modifierLock.isLocked(ModifierLockPolicy.Modifier.SYM)
+            if (swipeShift && swipeSym) {
+                // Word/paragraph selection semantics are undefined in v1;
+                // leave the whole gesture to the OS instead of consuming
+                // part of it.
+                swipeRejected = true
+                swipeLastEventTime = event.eventTime
+                return false
+            }
+            val step = when (preferences.swipeSensitivity) {
+                "high" -> 35f
+                "low" -> 75f
+                else -> 50f
+            }
+            swipePolicy = if (swipeSym)
+                SwipeStepPolicy(start = step * 1.6f, step = step * 2f,
+                    capPerSample = 2, capPerGesture = 12)
+            else
+                SwipeStepPolicy(start = step * 0.8f, step = step)
+            swipeGeneration = inputGeneration
+            swipeLastX = event.x
+            swipeLastY = event.y
+            swipeLastEventTime = event.eventTime
+            return true
+        }
+        if (swipeRejected) {
+            swipeLastEventTime = event.eventTime
+            return false
+        }
+        val policy = swipePolicy ?: return false
+        val dx = event.x - swipeLastX
+        val dy = event.y - swipeLastY
+        swipeLastX = event.x
+        swipeLastY = event.y
+        swipeLastEventTime = event.eventTime
+        val steps = policy.add(dx, dy)
+        if (steps != null) {
+            if (!swipeAccepted) {
+                swipeAccepted = true
+                // The held modifier was used as a chord: releasing it after
+                // the swipe must not toggle its lock.
+                modifierLock.onOtherAction()
+            }
+            if (swipeGeneration == inputGeneration) executeSwipeSteps(steps)
+            else resetSwipe()
+        }
+        return true
+    }
+
+    private fun executeSwipeSteps(steps: SwipeStepPolicy.Steps) {
+        val ic = currentInputConnection ?: return
+        if (swipeSym) {
+            moveByWordOrParagraph(ic, steps)
+            return
+        }
+        val keyCode = when (steps.axis) {
+            SwipeStepPolicy.Axis.X ->
+                if (steps.count > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
+            SwipeStepPolicy.Axis.Y ->
+                if (steps.count > 0) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP
+        }
+        if (swipeShift && steps.axis == SwipeStepPolicy.Axis.X &&
+            extendSelectionHorizontally(ic, steps.count)) return
+        val meta = if (swipeShift) KeyEvent.META_SHIFT_ON else 0
+        val now = android.os.SystemClock.uptimeMillis()
+        // Synthetic DPAD pairs go straight to the app and are never entered
+        // in injectedKeys, which tracks physical presses only.
+        repeat(kotlin.math.abs(steps.count)) {
+            ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0,
+                meta, -1, 0, KeyEvent.FLAG_SOFT_KEYBOARD, android.view.InputDevice.SOURCE_KEYBOARD))
+            ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0,
+                meta, -1, 0, KeyEvent.FLAG_SOFT_KEYBOARD, android.view.InputDevice.SOURCE_KEYBOARD))
+        }
+    }
+
+    /**
+     * Shift+horizontal swipe: extend the selection head by grapheme steps,
+     * keeping the anchor, mirroring EditingBindings.send — TextView
+     * selection extension can depend on a Shift span in its Editable rather
+     * than only a synthetic event's metaState. Returns false when no
+     * trustworthy snapshot exists, leaving the DPAD route as fallback.
+     */
+    private fun extendSelectionHorizontally(ic: InputConnection, count: Int): Boolean {
+        val snapshot = ic.getExtractedText(
+            android.view.inputmethod.ExtractedTextRequest(), 0) ?: return false
+        val text = snapshot.text?.toString() ?: return false
+        if (snapshot.partialStartOffset >= 0 || text.length > SWIPE_MAX_EXTRACTED ||
+            snapshot.selectionStart !in 0..text.length ||
+            snapshot.selectionEnd !in 0..text.length) return false
+        val boundaries = android.icu.text.BreakIterator.getCharacterInstance()
+        boundaries.setText(text)
+        var head = snapshot.selectionEnd
+        repeat(kotlin.math.abs(count)) {
+            val next = if (count > 0) boundaries.following(head) else boundaries.preceding(head)
+            if (next == android.icu.text.BreakIterator.DONE) return@repeat
+            head = next
+        }
+        return ic.setSelection(snapshot.startOffset + snapshot.selectionStart,
+            snapshot.startOffset + head)
+    }
+
+    /**
+     * SYM swipe: word movement horizontally, paragraph movement vertically,
+     * via one verified extracted-text snapshot per batch. Any snapshot that
+     * cannot be trusted (partial, offset, oversized, inconsistent selection)
+     * means no movement at all; there is no DPAD fallback for the same batch.
+     */
+    private fun moveByWordOrParagraph(ic: InputConnection, steps: SwipeStepPolicy.Steps) {
+        val snapshot = ic.getExtractedText(
+            android.view.inputmethod.ExtractedTextRequest(), 0) ?: return
+        val text = snapshot.text?.toString() ?: return
+        if (snapshot.startOffset != 0 || snapshot.partialStartOffset >= 0 ||
+            text.length > SWIPE_MAX_EXTRACTED) return
+        val selStart = snapshot.selectionStart
+        val selEnd = snapshot.selectionEnd
+        if (selStart !in 0..text.length || selEnd !in 0..text.length) return
+        var pos = if (steps.count > 0) maxOf(selStart, selEnd) else minOf(selStart, selEnd)
+        repeat(kotlin.math.abs(steps.count)) {
+            pos = when (steps.axis) {
+                SwipeStepPolicy.Axis.X ->
+                    if (steps.count > 0) nextWordStart(text, pos) else previousWordStart(text, pos)
+                SwipeStepPolicy.Axis.Y ->
+                    if (steps.count > 0) nextParagraphStart(text, pos)
+                    else previousParagraphStart(text, pos)
+            }
+        }
+        if (pos != selStart || pos != selEnd) ic.setSelection(pos, pos)
+    }
+
+    private fun wordBoundaries(text: String): List<Int> {
+        val iterator = android.icu.text.BreakIterator.getWordInstance(java.util.Locale.JAPANESE)
+        iterator.setText(text)
+        val boundaries = mutableListOf<Int>()
+        var boundary = iterator.first()
+        while (boundary != android.icu.text.BreakIterator.DONE) {
+            boundaries.add(boundary)
+            boundary = iterator.next()
+        }
+        return boundaries
+    }
+
+    private fun startsWord(text: String, boundaries: List<Int>, index: Int): Boolean {
+        val start = boundaries[index]
+        val end = boundaries.getOrNull(index + 1) ?: return false
+        return (start until end).any { Character.isLetterOrDigit(text[it]) }
+    }
+
+    private fun nextWordStart(text: String, pos: Int): Int {
+        val boundaries = wordBoundaries(text)
+        for (index in boundaries.indices) {
+            if (boundaries[index] > pos && startsWord(text, boundaries, index))
+                return boundaries[index]
+        }
+        return text.length
+    }
+
+    private fun previousWordStart(text: String, pos: Int): Int {
+        val boundaries = wordBoundaries(text)
+        for (index in boundaries.indices.reversed()) {
+            if (boundaries[index] < pos && startsWord(text, boundaries, index))
+                return boundaries[index]
+        }
+        return 0
+    }
+
+    private fun nextParagraphStart(text: String, pos: Int): Int {
+        val newline = text.indexOf('\n', pos)
+        return if (newline < 0) text.length else newline + 1
+    }
+
+    private fun previousParagraphStart(text: String, pos: Int): Int {
+        if (pos <= 0) return 0
+        // At a paragraph start, step to the previous paragraph's start;
+        // inside one, to its own start.
+        val end = if (text[pos - 1] == '\n') pos - 1 else pos
+        if (end <= 0) return 0
+        return text.lastIndexOf('\n', end - 1) + 1
     }
 
     private fun refreshStrip(updateVisibility: Boolean = true) {
@@ -1068,6 +1323,7 @@ class TitanImeService : InputMethodService() {
     private fun changeInputMode(selected: InputMode, persist: Boolean = true) {
         if (selected == inputMode) return
         modifierLock.clear()
+        resetSwipe()
         voice.cancel()
         currentInputConnection?.let { ic ->
             if (inputMode.usesTwelveKeyTable || inputMode == InputMode.QWERTY) commitComposition(ic)
@@ -1100,6 +1356,7 @@ class TitanImeService : InputMethodService() {
         voice.cancel()
         if (japanese) commitComposition(ic)
         modifierLock.clear()
+        resetSwipe()
         japanese = !japanese; preferences.japanese = japanese
         publishInputMode()
         panel = ""; renderPanel(); refreshStrip()
@@ -1657,6 +1914,8 @@ class TitanImeService : InputMethodService() {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         probeKey("DOWN", keyCode, event)
+        if (!KeyEvent.isModifierKey(keyCode) && keyCode != KeyEvent.KEYCODE_SYM &&
+            !isTitanFn(event)) resetSwipe()
         traceLifecycle { "keyDown press=${event.downTime} repeat=${event.repeatCount}" }
         noteModifierDown(event)
         val packed = packedKey(event.deviceId, keyCode)
