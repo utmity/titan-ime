@@ -24,6 +24,37 @@ the IME does not approximate screen geometry or guarantee these operations in
 every editor. Right Shift remapped to Ctrl remains Ctrl. Synthetic pairs strip
 Fn and retain Ctrl/Shift; physical consumed-key lifetime accounting is unchanged.
 
+## Keyboard-surface swipe
+
+Tracing a finger across the physical key surface moves the cursor in plain
+text input. The Titan 2 Elite reports the gesture to the IME as generic
+motion events (about 100 coordinate units per key pitch on both axes), so no
+key events are consumed by the swipe itself. The axis locks once one direction
+clearly dominates; after that only the locked axis counts and the remainder
+carries over, so reversing first cancels the remainder before stepping back.
+Per-sample and per-gesture caps drop excess movement instead of queueing it.
+
+Shift (held or toggle-locked) extends the selection horizontally. SYM makes
+horizontal movement word-wise and vertical movement paragraph-wise, with a
+double step distance and lower caps. The swipe does not run during
+composition/conversion or while candidates are shown, in the twelve-key
+layout, or in password fields.
+
+Settings (QWERTY page) control the feature:
+
+- Enable/disable (default on).
+- Sensitivity, 50–200% in 10% steps (default 100%). 100% is one cursor step
+  per half key pitch (50 units); higher percentages step over shorter
+  distances. The earlier high/standard/low values migrate to 140/100/70%.
+- Acceleration: none/weak/standard/strong (default standard). Slow tracing
+  stays 1:1 at the sensitivity distance; faster flicks amplify movement up
+  to a maximum gain of 1/1.6/2.2/3 respectively, based on smoothed speed.
+  SYM receives only half the amplification. A pause forgets the speed, so a
+  resumed gesture does not inherit the previous flick's gain.
+- An observation-only probe line (default on for device checks) shows the
+  motion events reaching the IME under the candidate bar; it changes no
+  input behaviour and can be turned off once the gesture is confirmed.
+
 ## Candidate navigation and kana conversion
 
 The horizontal candidate strip has been removed. The candidate grid is now the
