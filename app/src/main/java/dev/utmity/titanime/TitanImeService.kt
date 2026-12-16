@@ -1472,6 +1472,14 @@ class TitanImeService : InputMethodService() {
         // the app; never synthesize an early Up while the physical key is held.
         if (KeyEvent.isModifierKey(keyCode) || isTitanFn(event) || keyCode == KeyEvent.KEYCODE_SYM ||
             keyCode == KeyEvent.KEYCODE_FUNCTION) return super.onKeyDown(keyCode, event)
+        // SYM+Enter inserts a literal newline in multiline fields, so chat
+        // apps do not treat it as send. Composition is committed first.
+        if (SymEnterNewlinePolicy.matches(keyCode, event.isSymPressed,
+                currentInputEditorInfo?.inputType ?: 0)) {
+            if (preedit.isNotEmpty()) commitComposition(ic)
+            ic.commitText("\n", 1)
+            return true
+        }
         if (!directField && shortcutProfile.history?.matches(event, fnHeld) == true) {
             if (event.repeatCount == 0) { if (panel == "history") { panel = ""; renderPanel() } else openHistory() }
             return true
