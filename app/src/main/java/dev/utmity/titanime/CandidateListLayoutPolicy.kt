@@ -2,7 +2,8 @@ package dev.utmity.titanime
 
 /**
  * One candidate list with two heights. The same grid is rendered either
- * clipped to a single row (prediction and collapsed conversion) or at the
+ * clipped to a single row inside the toolbar row (prediction and collapsed
+ * conversion) or at the
  * full three-row height (opened conversion). The policy keeps the
  * collapsed/expanded/hidden decision out of the Android view code.
  */
