@@ -47,7 +47,7 @@ internal object CandidateListLayoutPolicy {
         return State(
             layout = if (expanded) Layout.EXPANDED else Layout.COLLAPSED,
             expandToggleVisible = expanded || total >= 2,
-            footerVisible = true,
+            footerVisible = expanded,
             conversion = conversion
         )
     }

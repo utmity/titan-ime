@@ -356,9 +356,10 @@ class TitanImeService : InputMethodService() {
                 }
             }
             addView(modeButton, LinearLayout.LayoutParams(dp(48), -1))
-            // The candidate strip shared this row before; it is gone. A
-            // flexible spacer keeps the remaining toolbar buttons together.
-            addView(View(this@TitanImeService), LinearLayout.LayoutParams(0, 0, 1f))
+            // The unified candidate list shares this row, where the strip
+            // used to be: collapsed it is one row high, expanded it grows
+            // the row to the full grid height. No extra row is added.
+            addView(ensureCandidateGrid(), LinearLayout.LayoutParams(0, dp(52), 1f))
             expandButton = panelButton("⌃") { toggleCandidates() }.apply { gravity = android.view.Gravity.CENTER }
             addView(expandButton, LinearLayout.LayoutParams(dp(48), -1))
             microphoneButton = android.widget.ImageButton(this@TitanImeService).apply {
@@ -389,12 +390,10 @@ class TitanImeService : InputMethodService() {
         }
         toolbarRow = bar
         addView(bar, LinearLayout.LayoutParams(-1, -2))
-        // The unified candidate list sits directly below the toolbar. The grid
-        // scroll view changes height with the layout policy; the footer is
-        // shared by the collapsed and expanded forms.
+        // Below the toolbar row only the expanded-state footer remains; the
+        // grid itself lives inside the toolbar row.
         candidateListHost = LinearLayout(this@TitanImeService).apply {
             orientation = LinearLayout.VERTICAL
-            addView(ensureCandidateGrid(), LinearLayout.LayoutParams(-1, dp(52)))
             val footer = TextView(this@TitanImeService).apply {
                 textSize = 12f
                 setTextColor(0xff5f6368.toInt())
@@ -621,17 +620,19 @@ class TitanImeService : InputMethodService() {
         val raw = rawCandidate()
         val state = CandidateListLayoutPolicy.decide(directField, panel,
             output.preedit.hasHighlightedPosition(), candidates.size, raw != null)
+        val scroll = ensureCandidateGrid()
         if (!state.visible) {
             host.visibility = View.GONE
+            scroll.visibility = View.GONE
             updateExpandButton(state)
             return
         }
         host.visibility = if (toolbarRow?.visibility == View.VISIBLE) View.VISIBLE else View.GONE
-        val scroll = ensureCandidateGrid()
+        scroll.visibility = View.VISIBLE
         val height = if (state.layout == CandidateListLayoutPolicy.Layout.EXPANDED) dp(168)
             else dp(52 * state.visibleRows)
         if (scroll.layoutParams?.height != height) {
-            scroll.layoutParams = LinearLayout.LayoutParams(-1, height)
+            scroll.layoutParams = LinearLayout.LayoutParams(0, height, 1f)
             scroll.requestLayout()
         }
         val total = candidates.size + if (raw == null) 0 else 1
@@ -1119,7 +1120,7 @@ class TitanImeService : InputMethodService() {
         // toolbar-hidden modes keep their previous "navigation opens it" path.
         val candidateActive = when (layout.layout) {
             CandidateListLayoutPolicy.Layout.EXPANDED -> panel == "candidates"
-            CandidateListLayoutPolicy.Layout.COLLAPSED -> panel.isEmpty() && candidateListHost?.visibility == View.VISIBLE
+            CandidateListLayoutPolicy.Layout.COLLAPSED -> panel.isEmpty() && candidateGridScroll?.visibility == View.VISIBLE && toolbarRow?.visibility == View.VISIBLE
             CandidateListLayoutPolicy.Layout.HIDDEN -> false
         }
         if (event.keyCode == KeyEvent.KEYCODE_ESCAPE || event.keyCode == KeyEvent.KEYCODE_BACK) {

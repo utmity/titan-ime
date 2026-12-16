@@ -33,7 +33,7 @@ class CandidateListLayoutPolicyTest {
         assertEquals(CandidateListLayoutPolicy.Layout.COLLAPSED, state.layout)
         assertEquals(1, state.visibleRows)
         assertTrue(state.visible)
-        assertTrue(state.footerVisible)
+        assertFalse(state.footerVisible)
     }
 
     @Test fun aCollapsedConversionStaysCollapsed() {
@@ -48,6 +48,7 @@ class CandidateListLayoutPolicyTest {
         assertEquals(CandidateListLayoutPolicy.Layout.EXPANDED, state.layout)
         assertEquals(CandidateListLayoutPolicy.EXPANDED_ROWS, state.visibleRows)
         assertTrue(state.expandToggleVisible)
+        assertTrue(state.footerVisible)
     }
 
     @Test fun otherPanelsLeaveTheCandidateListCollapsed() {
@@ -60,7 +61,7 @@ class CandidateListLayoutPolicyTest {
         val rawOnly = decide(candidateCount = 0, rawCandidate = true)
         assertEquals(CandidateListLayoutPolicy.Layout.COLLAPSED, rawOnly.layout)
         assertFalse(rawOnly.expandToggleVisible)
-        assertTrue(rawOnly.footerVisible)
+        assertFalse(rawOnly.footerVisible)
 
         val nativeAndRaw = decide(candidateCount = 1, rawCandidate = true)
         assertEquals(CandidateListLayoutPolicy.Layout.COLLAPSED, nativeAndRaw.layout)
