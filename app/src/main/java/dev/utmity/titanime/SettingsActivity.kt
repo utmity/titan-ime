@@ -140,7 +140,25 @@ class SettingsActivity : Activity() {
                 }
                 text("キーボード面スワイプ（実験的）：平文入力中にキー表面をなぞるとカーソルが移動します。Shift併用（同時押し・ロックとも）で範囲選択、SYM併用で左右は単語単位・上下は段落単位の移動です。変換中・候補表示中・12キー・パスワード欄では働きません。")
                 choices("swipe_enabled", "キーボード面スワイプ", listOf("on" to "有効（標準）", "off" to "無効"), if (preferences.swipeEnabled) "on" else "off") { preferences.swipeEnabled = it == "on" }
-                choices("swipe_sensitivity", "スワイプ感度", listOf("high" to "高：短い距離で移動", "standard" to "標準", "low" to "低：長い距離で移動"), preferences.swipeSensitivity) { preferences.swipeSensitivity = it }
+                text("スワイプ感度は、カーソル1文字分に必要ななぞり距離の調整です。100%が標準（半キー分）で、上げるほど短い距離で移動し、下げるほど長い距離が必要になります。")
+                choices("swipe_sensitivity", "スワイプ感度",
+                    (SwipeStepPolicy.SENSITIVITY_MIN_PERCENT..SwipeStepPolicy.SENSITIVITY_MAX_PERCENT
+                        step SwipeStepPolicy.SENSITIVITY_STEP_PERCENT).map { percent ->
+                        percent.toString() to when {
+                            percent == 100 -> "100%（標準）"
+                            percent > 100 -> "$percent%（短い距離で移動）"
+                            else -> "$percent%（長い距離で移動）"
+                        }
+                    },
+                    preferences.swipeSensitivityPercent.toString()
+                ) { preferences.setSwipeSensitivityPercent(it.toInt()) }
+                text("スワイプ加速度は、速くなぞったときに移動量を増やす調整です。ゆっくりなぞる精密な移動は感度通りのままで、速いフリックほど同じ距離で遠くまで移動します。")
+                choices("swipe_acceleration", "スワイプ加速度", listOf(
+                    "none" to "なし：速度によらず一定",
+                    "weak" to "弱",
+                    "standard" to "標準",
+                    "strong" to "強：速いフリックで大きく移動"
+                ), preferences.swipeAcceleration) { preferences.swipeAcceleration = it }
                 text("キーボード面スワイプのプローブ（実機確認用）：キー表面をなぞったときIMEに届くイベントを候補バーの下に1行表示します。観測のみで入力動作は変えません。確認が終わったら無効にしてください。")
                 choices("swipe_probe", "スワイプ・プローブ表示", listOf("on" to "有効（標準）", "off" to "無効"), if (preferences.swipeProbe) "on" else "off") { preferences.swipeProbe = it == "on" }
             }

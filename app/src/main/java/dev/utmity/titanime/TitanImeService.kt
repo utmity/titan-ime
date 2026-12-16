@@ -51,7 +51,8 @@ class TitanImeService : InputMethodService() {
             modifierLock.clear()
             refreshStrip(updateVisibility = false)
         }
-        if (key == null || key == "swipe_enabled" || key == "swipe_sensitivity") resetSwipe()
+        if (key == null || key == "swipe_enabled" || key == "swipe_sensitivity" ||
+            key == "swipe_acceleration") resetSwipe()
         if (key == null || key == "swipe_probe") {
             if (!preferences.swipeProbe) probeText = ""
             refreshStrip(updateVisibility = false)
@@ -873,16 +874,19 @@ class TitanImeService : InputMethodService() {
                 swipeLastEventTime = event.eventTime
                 return false
             }
-            val step = when (preferences.swipeSensitivity) {
-                "high" -> 35f
-                "low" -> 75f
-                else -> 50f
-            }
+            val step = SwipeStepPolicy.stepForSensitivity(
+                preferences.swipeSensitivityPercent)
+            val gain = preferences.swipeAccelerationGain
+            // SYM keeps its restraint: double step, lower caps, and only
+            // half the velocity amplification.
             swipePolicy = if (swipeSym)
                 SwipeStepPolicy(start = step * 1.6f, step = step * 2f,
-                    capPerSample = 2, capPerGesture = 12)
+                    capPerSample = 2, capPerGesture = 12,
+                    maxVelocityGain = 1f + (gain - 1f) / 2f)
             else
-                SwipeStepPolicy(start = step * 0.8f, step = step)
+                SwipeStepPolicy(start = step * 0.8f, step = step,
+                    maxVelocityGain = gain)
+            swipePolicy?.prime(event.eventTime)
             swipeGeneration = inputGeneration
             swipeLastX = event.x
             swipeLastY = event.y
@@ -899,7 +903,7 @@ class TitanImeService : InputMethodService() {
         swipeLastX = event.x
         swipeLastY = event.y
         swipeLastEventTime = event.eventTime
-        val steps = policy.add(dx, dy)
+        val steps = policy.add(dx, dy, event.eventTime)
         if (steps != null) {
             if (!swipeAccepted) {
                 swipeAccepted = true

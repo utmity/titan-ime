@@ -94,4 +94,72 @@ class SwipeStepPolicyTest {
         // Vertical movement can lock a fresh axis after reset.
         assertEquals(Steps(Axis.Y, -1), policy.add(0f, -60f))
     }
+
+    // Velocity amplification: max gain 3, primed at t=0.
+    private fun velocityPolicy(maxGain: Float = 3f) =
+        SwipeStepPolicy(start = 40f, step = 50f, maxVelocityGain = maxGain)
+            .also { it.prime(0L) }
+
+    @Test fun fastFlickMovesFurtherThanSameDistanceSlow() {
+        // 50 units in 16ms is a flick: gain 3, three steps.
+        assertEquals(Steps(Axis.X, 3), velocityPolicy().add(50f, 0f, 16L))
+        // The same 50 units over 200ms is deliberate tracing: 1:1.
+        assertEquals(Steps(Axis.X, 1), velocityPolicy().add(50f, 0f, 200L))
+    }
+
+    @Test fun mediumSpeedGetsPartialGain() {
+        // 50 units in 50ms = 1000 units/sec, gain 2.2, two steps.
+        assertEquals(Steps(Axis.X, 2), velocityPolicy().add(50f, 0f, 50L))
+    }
+
+    @Test fun velocityGainIsCappedBySetting() {
+        assertEquals(Steps(Axis.X, 2), velocityPolicy(2f).add(50f, 0f, 16L))
+        assertEquals(Steps(Axis.X, 1), velocityPolicy(1f).add(50f, 0f, 16L))
+    }
+
+    @Test fun pauseForgetsSpeed() {
+        val policy = velocityPolicy()
+        assertEquals(Steps(Axis.X, 3), policy.add(50f, 0f, 16L))
+        // 300ms later the flick's gain no longer applies.
+        assertEquals(Steps(Axis.X, 1), policy.add(50f, 0f, 316L))
+    }
+
+    @Test fun speedIsSmoothedNotInstant() {
+        val policy = velocityPolicy()
+        assertNull(policy.add(25f, 0f, 100L))
+        // One fast sample after slow tracing only partly raises the gain:
+        // smoothed speed gives one step, instant speed would give two.
+        assertEquals(Steps(Axis.X, 1), policy.add(25f, 0f, 116L))
+    }
+
+    @Test fun noTimestampKeepsLegacyBehaviour() {
+        val policy = SwipeStepPolicy(start = 40f, step = 50f, maxVelocityGain = 3f)
+        assertEquals(Steps(Axis.X, 1), policy.add(90f, 0f))
+    }
+
+    @Test fun sensitivityPercentMigrationAndClamp() {
+        assertEquals(140, SwipeStepPolicy.sensitivityPercent("high"))
+        assertEquals(100, SwipeStepPolicy.sensitivityPercent("standard"))
+        assertEquals(70, SwipeStepPolicy.sensitivityPercent("low"))
+        assertEquals(120, SwipeStepPolicy.sensitivityPercent("120"))
+        assertEquals(120, SwipeStepPolicy.sensitivityPercent("123"))
+        assertEquals(50, SwipeStepPolicy.sensitivityPercent("10"))
+        assertEquals(200, SwipeStepPolicy.sensitivityPercent("999"))
+        assertEquals(100, SwipeStepPolicy.sensitivityPercent("bogus"))
+        assertEquals(100, SwipeStepPolicy.sensitivityPercent(null))
+    }
+
+    @Test fun stepForSensitivityPercent() {
+        assertEquals(50f, SwipeStepPolicy.stepForSensitivity(100), 0.01f)
+        assertEquals(25f, SwipeStepPolicy.stepForSensitivity(200), 0.01f)
+        assertEquals(100f, SwipeStepPolicy.stepForSensitivity(50), 0.01f)
+    }
+
+    @Test fun accelerationGainLevels() {
+        assertEquals(1f, SwipeStepPolicy.accelerationGain("none"), 0.01f)
+        assertEquals(1.6f, SwipeStepPolicy.accelerationGain("weak"), 0.01f)
+        assertEquals(2.2f, SwipeStepPolicy.accelerationGain("standard"), 0.01f)
+        assertEquals(3f, SwipeStepPolicy.accelerationGain("strong"), 0.01f)
+        assertEquals(2.2f, SwipeStepPolicy.accelerationGain(null), 0.01f)
+    }
 }

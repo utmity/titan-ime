@@ -33,6 +33,7 @@ internal class ImePreferences(context: Context) {
     private var cachedSwipeProbe = true
     private var cachedSwipeEnabled = true
     private var cachedSwipeSensitivity = "standard"
+    private var cachedSwipeAcceleration = "standard"
     private var cachedToggle = "fn"
     private var cachedSegments = "hl"
     private var cachedInputMode = InputMode.QWERTY
@@ -81,6 +82,7 @@ internal class ImePreferences(context: Context) {
         cachedSwipeProbe = store.getBoolean("swipe_probe", true)
         cachedSwipeEnabled = store.getBoolean("swipe_enabled", true)
         cachedSwipeSensitivity = store.getString("swipe_sensitivity", "standard") ?: "standard"
+        cachedSwipeAcceleration = store.getString("swipe_acceleration", "standard") ?: "standard"
         cachedToggle = store.getString("toggle", "fn") ?: "fn"
         cachedSegments = store.getString("segments", "hl") ?: "hl"
         cachedInputMode = InputMode.restore(store.getString("input_mode", null))
@@ -119,6 +121,7 @@ internal class ImePreferences(context: Context) {
             "swipe_probe" -> cachedSwipeProbe = store.getBoolean(key, true)
             "swipe_enabled" -> cachedSwipeEnabled = store.getBoolean(key, true)
             "swipe_sensitivity" -> cachedSwipeSensitivity = store.getString(key, "standard") ?: "standard"
+            "swipe_acceleration" -> cachedSwipeAcceleration = store.getString(key, "standard") ?: "standard"
             "toggle" -> cachedToggle = store.getString(key, "fn") ?: "fn"
             "segments" -> {
                 cachedSegments = store.getString(key, "hl") ?: "hl"
@@ -196,13 +199,26 @@ internal class ImePreferences(context: Context) {
         get() { ensureLoaded(); return cachedSwipeProbe }
         set(value) { cachedSwipeProbe = value; store.edit().putBoolean("swipe_probe", value).apply() }
     // Keyboard-surface swipe cursor movement. Default on for the on-device
-    // check; sensitivity is "high" / "standard" / "low".
+    // check. Sensitivity is stored under the original key as a percent
+    // string ("50".."200"); the earlier "high"/"standard"/"low" values
+    // migrate on read (see SwipeStepPolicy.sensitivityPercent).
     var swipeEnabled: Boolean
         get() { ensureLoaded(); return cachedSwipeEnabled }
         set(value) { cachedSwipeEnabled = value; store.edit().putBoolean("swipe_enabled", value).apply() }
-    var swipeSensitivity: String
-        get() { ensureLoaded(); return cachedSwipeSensitivity }
-        set(value) { cachedSwipeSensitivity = value; store.edit().putString("swipe_sensitivity", value).apply() }
+    val swipeSensitivityPercent: Int
+        get() { ensureLoaded(); return SwipeStepPolicy.sensitivityPercent(cachedSwipeSensitivity) }
+    fun setSwipeSensitivityPercent(percent: Int) {
+        val snapped = SwipeStepPolicy.sensitivityPercent(percent.toString())
+        cachedSwipeSensitivity = snapped.toString()
+        store.edit().putString("swipe_sensitivity", cachedSwipeSensitivity).apply()
+    }
+    // Velocity amplification for fast swipes: "none" / "weak" / "standard"
+    // / "strong", mapped to a maximum gain by SwipeStepPolicy.
+    var swipeAcceleration: String
+        get() { ensureLoaded(); return cachedSwipeAcceleration }
+        set(value) { cachedSwipeAcceleration = value; store.edit().putString("swipe_acceleration", value).apply() }
+    val swipeAccelerationGain: Float
+        get() { ensureLoaded(); return SwipeStepPolicy.accelerationGain(cachedSwipeAcceleration) }
     var toggle: String
         get() { ensureLoaded(); return cachedToggle }
         set(value) { cachedToggle = value; store.edit().putString("toggle", value).apply() }
