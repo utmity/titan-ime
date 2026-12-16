@@ -4,7 +4,7 @@
 
 The [reference article](https://note.com/urabe_fujinawa/n/n4a8c92ebd452) describes a private physical-keyboard IME using an on-device Mozc engine, built on Linux under WSL2. Its application is not published for reuse. Titan adopts the engine/frontend separation, not the article's application or shortcut mappings. English completion, JMdict and custom fonts are not needed for basic kana-kanji conversion and are not imported.
 
-Mozc owns romaji interpretation, preedit, segmentation, dictionary conversion and candidate state. Titan owns Android InputConnection updates, the candidate strip, language switching and physical modifier routing. The previous production RomajiComposer is removed; its relevant regression cases move to the real-device harness. The upstream romaji table is retained with five explicit nna/nni/nnu/nne/nno rules to preserve Titan's doubled-n spelling. This is Mozc configuration, not a second converter.
+Mozc owns romaji interpretation, preedit, segmentation, dictionary conversion and candidate state. Titan owns Android InputConnection updates, the unified candidate list, language switching and physical modifier routing. The previous production RomajiComposer is removed; its relevant regression cases move to the real-device harness. The upstream romaji table is retained with five explicit nna/nni/nnu/nne/nno rules to preserve Titan's doubled-n spelling. This is Mozc configuration, not a second converter.
 
 Priority order: (1) reliable kana → Space conversion → candidate selection → Enter commitment; (2) editor lifecycle and physical-key regression coverage; (3) segment navigation and conversion quality; (4) learning/user dictionary; (5) settings and additional shortcuts.
 
@@ -42,8 +42,8 @@ This is the OSS dictionary, not Google's proprietary Japanese Input dictionary. 
 
 - Fn+Space: default EN/JA toggle; settings can select Sym+Space or Alt+Space. Ctrl+Shift+J is removed; Android retains Ctrl+Space.
 - Roman letters: Mozc composing kana. Pending Latin letters retain half width.
-- Space with preedit: convert / advance candidate. Candidate strip can also select by touch.
-- The candidate strip uses a compact Android input view (no software keyboard keys). The candidates-only window was clipped on this device; reserving input-view space makes candidates visible and touchable above navigation controls. It remains visible in Japanese mode even with empty preedit.
+- Space with preedit: convert / advance candidate. The candidate grid can also select by touch.
+- The unified candidate grid uses a compact Android input view (no software keyboard keys). It is collapsed to one row during prediction and expanded to three rows when conversion opens; reserving input-view space keeps it visible and touchable above navigation controls. The list is hidden when there is nothing to show (no native candidates and no raw-romaji row).
 - Enter with preedit: commit only. A subsequent Enter is passed to the editor.
 - Escape: Mozc cancel/back-to-reading behavior. Backspace: Mozc editing behavior.
 - Except conversion-only Fn+H/L and Fn+U/O, Sym, standard function modifier and the observed Titan Fn pair (403/251): preserved bypass routing. Pending composition is committed before the modified event, with ordering on the same InputConnection.

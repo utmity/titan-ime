@@ -3,8 +3,8 @@ package dev.utmity.titanime
 import org.junit.Assert.*
 import org.junit.Test
 
-/** Grid math behind the expanded candidate panel and the strip's
- * scroll-into-view behaviour. */
+/** Grid math behind the unified candidate list and its scroll-into-view
+ * behaviour in both the collapsed one-row and expanded forms. */
 class CandidateGridTest {
     @Test fun columnsStayBetweenThreeAndFour() {
         assertEquals(3, CandidateGrid.columnsForWidth(320))

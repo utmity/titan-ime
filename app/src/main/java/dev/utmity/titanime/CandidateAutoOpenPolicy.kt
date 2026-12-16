@@ -1,8 +1,8 @@
 package dev.utmity.titanime
 
 /**
- * Decides whether producing a new Mozc output should open or close the
- * expanded candidate panel. Kept pure so the transition rules (fresh
+ * Decides whether producing a new Mozc output should expand or collapse the
+ * candidate list. Kept pure so the transition rules (fresh
  * conversion start, manual-close suppression, conversion end) are testable
  * without Android views or a native engine.
  */

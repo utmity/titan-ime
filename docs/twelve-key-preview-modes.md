@@ -116,7 +116,7 @@ comparing against the user's actual Android keyboard.
    composition mode, but still needs on-device JNI input tests.
 3. The fullwidth digit+symbol cycling uses `InputConnection.setComposingText`
    for the current character, not the Mozc session; verify Android cursor and
-   candidate strip synchronization on real editors.
+   candidate list synchronization on real editors.
 4. Preview numeric mode needs verification for quick repeated taps, A/Q caret movement,
    Backspace, selection replacement, space/enter, and field changes.
 5. The ordinary application must not change behavior or latency.

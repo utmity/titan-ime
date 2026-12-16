@@ -26,26 +26,44 @@ Fn and retain Ctrl/Shift; physical consumed-key lifetime accounting is unchanged
 
 ## Candidate navigation and kana conversion
 
-With a non-empty composition and at least two candidates, Fn+J (next), Fn+K
-(previous), Down or Up opens the expanded candidate panel with the selection
-moved one step from the focused candidate. When the segment profile is J/K and a
-segment is highlighted, movement switches to Fn+H/L exactly like the open panel.
-Without a composition, or with fewer than two candidates, these keys keep their
-existing cursor/editor meaning. Movement wraps and counts the raw-romaji row as
-the final candidate.
+The horizontal candidate strip has been removed. The candidate grid is now the
+only list; it is shown when there is at least one candidate (or the raw-romaji
+row) and the toolbar is visible: prediction and collapsed conversion show the
+same grid clipped to one row, and conversion start or the toolbar expand button
+shows the full three-row grid. The toolbar buttons that used to share the strip row (mode,
+expand, voice, IME switcher, menu) remain in their own row directly above the
+list; other panels stay below it.
 
-The panel also opens automatically on the output that starts conversion (Space
+With a non-empty composition and at least two candidates, Fn+J (next), Fn+K
+(previous), Down or Up moves the list selection one step from the focused
+candidate. When the segment profile is J/K and a segment is highlighted,
+movement switches to Fn+H/L exactly like the expanded list. Without a
+composition, or with fewer than two candidates, these keys keep their existing
+cursor/editor meaning. Movement wraps and counts the raw-romaji row as the final
+candidate. While the list is collapsed, moving beyond the visible row scrolls
+the selected row into view instead of expanding the list automatically.
+
+The full list opens automatically on the output that starts conversion (Space
 transitions the reading to a highlighted segment with at least two candidates),
-selecting Mozc's focused candidate. Prediction-only typing does not auto-open
-it. Further Space presses keep native candidate routing while the panel stays
-open and its selection follows the focused candidate. Enter commits and closes
-the panel; ending or cancelling conversion closes it too. Esc/Back while the
-panel is open closes only the panel and keeps the conversion; with no panel,
-Esc keeps its existing Mozc routing (back to reading). Closing the candidate
-panel manually during conversion suppresses auto-open for the rest of that
-conversion; only a fresh conversion start auto-opens again, and Fn+J/K still
-reopens it. Esc/Back dismissal is checked before input-connection, shortcut and
-voice handling, and repeats/Up of a dismissing press are consumed.
+selecting Mozc's focused candidate. Further Space presses keep native candidate
+routing while the list stays expanded and its selection follows the focused
+candidate. Enter commits. Ending or cancelling conversion collapses the list
+back to one row. Esc/Back, the close button and the expand toggle collapse the
+list to one row and keep the conversion; with no list expanded, Esc keeps its
+existing Mozc routing (back to reading). While the list is collapsed, Enter
+commits the selected cell and the same navigation keys move the selection.
+Collapsing the list manually during conversion suppresses auto-expansion for
+the rest of that conversion; only a fresh conversion start auto-expands again.
+Since the collapsed list remains visible, Fn+J/K scroll the selected row rather
+than re-expanding it; the expand button is the explicit way back to three rows.
+Esc/Back dismissal is checked before input-connection, shortcut and voice
+handling, and repeats/Up of a dismissing press are consumed.
+
+The toolbar-display setting still governs whether the candidate list is visible
+at all: the "conversion only" mode hides the collapsed prediction list, and the
+existing Fn+J/K fallback opens the expanded list in that case. The raw-romaji
+row remains the final grid cell, and the `n/total` footer is shared by the
+collapsed and expanded forms.
 
 During composition or conversion, Sym+F (digit-6 position), Sym+Z (digit-7
 position), Sym+X (digit-8 position), Sym+C (digit-9 position) and Sym+Q

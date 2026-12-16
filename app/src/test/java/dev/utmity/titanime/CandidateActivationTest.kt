@@ -3,11 +3,11 @@ package dev.utmity.titanime
 import org.junit.Assert.*
 import org.junit.Test
 
-/** Activation policy for candidate taps on the strip and in the expanded
- * panel. Regression cover for two bugs: a grid tap during conversion used
+/** Activation policy for candidate taps in both forms of the unified list.
+ * Regression cover for two bugs: a grid tap during conversion used
  * to send ENTER and commit the whole composition, and a tap used to only
  * highlight, leaving even the chosen segment uncommitted. A tap must
- * resolve to the segment submit in both UIs. */
+ * resolve to the segment submit in either height. */
 class CandidateActivationTest {
     @Test fun tapDuringConversionSubmitsOnlyTheFocusedSegment() {
         assertEquals(

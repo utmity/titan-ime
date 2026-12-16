@@ -52,26 +52,11 @@ class TitanImeService : InputMethodService() {
     private var compositionStart = -1
     private var preedit = ""
     private var output = Output.getDefaultInstance()
-    private var candidateRow: LinearLayout? = null
-    private var candidateScroll: HorizontalScrollView? = null
-    private var stripFocusedView: TextView? = null
-    // Candidate strip reuse: the row's views are pooled and only rebuilt when
-    // the rendered state actually changes (see CandidatePresentation.StripState).
-    private var lastStripState: CandidatePresentation.StripState? = null
-    private val candidateViewPool = mutableListOf<TextView>()
-    private var stripPlaceholderView: TextView? = null
-    private var stripRawView: TextView? = null
-    private var stripCommitView: TextView? = null
-    private val candidateClickListener = View.OnClickListener { view ->
-        val candidateId = view.tag as? Int ?: return@OnClickListener
-        val ic = currentInputConnection ?: return@OnClickListener
-        if (!synchronizeEditor(ic)) return@OnClickListener
-        val action = CandidateActivation.action(output.preedit.hasHighlightedPosition(), explicitCommit = false)
-        val result = engine?.command(if (action == CandidateActivation.Action.HIGHLIGHT_AND_COMMIT)
-            SessionCommand.CommandType.HIGHLIGHT_CANDIDATE else SessionCommand.CommandType.SUBMIT_CANDIDATE, candidateId)
-            ?: return@OnClickListener
-        applyOutput(ic, result)
-    }
+    // One candidate list: the same grid is shown one row high (collapsed) or
+    // at the full three-row height (expanded). The toolbar buttons sit in their
+    // own row directly above it.
+    private var candidateListHost: LinearLayout? = null
+    private var candidateFooter: TextView? = null
     private var menuButton: TextView? = null
     private var imeSwitcherButton: TextView? = null
     private var customImeSwitcherVisible = false
@@ -81,7 +66,7 @@ class TitanImeService : InputMethodService() {
     private var expandedIndex = 0
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
     private var supportPanel: LinearLayout? = null
-    // Expanded candidate grid: one reusable ScrollView whose cells are pooled.
+    // Unified candidate grid: one reusable ScrollView whose cells are pooled.
     // The grid is rebuilt only when the candidate set changes; moving the
     // selection restyles two cells and scrolls the selected row into view.
     private var candidateGridScroll: android.widget.ScrollView? = null
@@ -346,36 +331,21 @@ class TitanImeService : InputMethodService() {
     // this device clips to the navigation bar when no software input view exists.
     override fun onCreateInputView(): View = LinearLayout(this).apply {
         inlineBatch?.cancel(); inlineBatch = null; inlineVisible = false
-        // The pooled strip views belong to the previous row hierarchy.
-        lastStripState = null
-        candidateViewPool.clear()
-        stripPlaceholderView = null
-        stripRawView = null
-        stripCommitView = null
-        stripFocusedView = null
-        // The candidate grid views likewise belong to the previous panel.
+        // The candidate grid views belong to the previous view hierarchy.
+        candidateListHost = null
+        candidateFooter = null
         candidateGridScroll = null
         candidateGridRows = null
         candidateCellPool.clear()
         candidateRowPool.clear()
         candidateGridKey = null
         candidateGridSelected = -1
+        expandedIndex = 0
         orientation = LinearLayout.VERTICAL
         setBackgroundColor(android.graphics.Color.WHITE)
         // Some hardware-keyboard devices report zero bottom inset for the IME
         // even while its navigation buttons overlap the candidate window.
         val navigationClearance = (32 * resources.displayMetrics.density).toInt()
-        val scroll = HorizontalScrollView(this@TitanImeService).apply {
-            minimumHeight = (48 * resources.displayMetrics.density).toInt()
-            // A fading edge is the scrollability cue: candidates no longer
-            // look simply cut off at the fixed buttons on the right.
-            setHorizontalFadingEdgeEnabled(true)
-            setFadingEdgeLength(dp(24))
-            candidateScroll = this
-            candidateRow = LinearLayout(this@TitanImeService).apply {
-                setPadding(dp(4), 0, dp(4), 0)
-            }.also { addView(it) }
-        }
         val bar = LinearLayout(this@TitanImeService).apply {
             gravity = android.view.Gravity.CENTER_VERTICAL
             minimumHeight = dp(48)
@@ -386,7 +356,9 @@ class TitanImeService : InputMethodService() {
                 }
             }
             addView(modeButton, LinearLayout.LayoutParams(dp(48), -1))
-            addView(scroll, LinearLayout.LayoutParams(0, -2, 1f))
+            // The candidate strip shared this row before; it is gone. A
+            // flexible spacer keeps the remaining toolbar buttons together.
+            addView(View(this@TitanImeService), LinearLayout.LayoutParams(0, -1, 1f))
             expandButton = panelButton("⌃") { toggleCandidates() }.apply { gravity = android.view.Gravity.CENTER }
             addView(expandButton, LinearLayout.LayoutParams(dp(48), -1))
             microphoneButton = android.widget.ImageButton(this@TitanImeService).apply {
@@ -417,6 +389,23 @@ class TitanImeService : InputMethodService() {
         }
         toolbarRow = bar
         addView(bar, LinearLayout.LayoutParams(-1, -2))
+        // The unified candidate list sits directly below the toolbar. The grid
+        // scroll view changes height with the layout policy; the footer is
+        // shared by the collapsed and expanded forms.
+        candidateListHost = LinearLayout(this@TitanImeService).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(ensureCandidateGrid(), LinearLayout.LayoutParams(-1, dp(52)))
+            val footer = TextView(this@TitanImeService).apply {
+                textSize = 12f
+                setTextColor(0xff5f6368.toInt())
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(4), dp(12), dp(4))
+                minimumHeight = dp(32)
+            }
+            candidateFooter = footer
+            addView(footer, LinearLayout.LayoutParams(-1, -2))
+        }
+        addView(candidateListHost, LinearLayout.LayoutParams(-1, -2))
         autofillRow = LinearLayout(this@TitanImeService)
         addView(HorizontalScrollView(this@TitanImeService).apply { addView(autofillRow) })
         supportPanel = LinearLayout(this@TitanImeService).apply { orientation = LinearLayout.VERTICAL }
@@ -602,21 +591,9 @@ class TitanImeService : InputMethodService() {
             visibility = if (directField) View.GONE else View.VISIBLE
         }
         updateVoiceButton()
-        val raw = if (!directField && japanese && preedit.isNotEmpty()) rawRomaji.candidate else null
-        val state = CandidatePresentation.stripState(output, preedit, raw, japanese,
-            directField, inlineVisible, panel == "candidates")
-        expandButton?.apply { visibility = if (!directField && state.expandable) View.VISIBLE else View.GONE; text = if (panel == "candidates") "⌄" else "⌃"; contentDescription = if (panel == "candidates") "候補一覧を閉じる" else "候補一覧を開く" }
-        if (state != lastStripState) {
-            rebuildStrip(state)
-            lastStripState = state
-            ensureStripFocusVisible(state)
-        }
+        renderCandidateList(syncSelection = true)
         if (panel == "candidates") {
             if (preedit.isEmpty()) panel = ""
-            else CandidatePresentation.focusedId(output)?.let { id ->
-                val index = CandidatePresentation.expanded(output).indexOfFirst { it.id == id }
-                if (index >= 0) expandedIndex = index
-            }
             renderPanel()
         }
         if (updateVisibility) {
@@ -629,85 +606,57 @@ class TitanImeService : InputMethodService() {
         }
     }
 
-    /** Rebuild the candidate row's children, reusing pooled TextViews. Only
-     * called when the rendered state changed; see refreshStrip. */
-    private fun rebuildStrip(state: CandidatePresentation.StripState) {
-        val row = candidateRow ?: return
-        row.removeAllViews()
-        stripFocusedView = null
-        val candidates = CandidatePresentation.candidates(output)
-        if (candidates.isEmpty()) {
-            val placeholder = stripPlaceholderView ?: TextView(this@TitanImeService).apply {
-                textSize = 18f
-                setTextColor(android.graphics.Color.BLACK)
-                setPadding(dp(12), dp(8), dp(12), dp(8))
-                // Same height as a candidate cell so the bar does not change
-                // height when composition starts or ends.
-                minimumHeight = dp(48)
-                gravity = android.view.Gravity.CENTER_VERTICAL
-            }.also { stripPlaceholderView = it }
-            placeholder.text = state.preedit
-            row.addView(placeholder)
+    private fun rawCandidate(): String? =
+        if (!directField && japanese && preedit.isNotEmpty()) rawRomaji.candidate else null
+
+    /**
+     * Render the single candidate list. The collapsed form is the same grid
+     * clipped to one row; the selected row is scrolled into view, so moving
+     * the selection never silently expands the list. Only the height and the
+     * panel state differ between the two forms.
+     */
+    private fun renderCandidateList(syncSelection: Boolean) {
+        val host = candidateListHost ?: return
+        val candidates = CandidatePresentation.expanded(output)
+        val raw = rawCandidate()
+        val state = CandidateListLayoutPolicy.decide(directField, panel,
+            output.preedit.hasHighlightedPosition(), candidates.size, raw != null)
+        if (!state.visible) {
+            host.visibility = View.GONE
+            updateExpandButton(state)
+            return
         }
-        candidates.forEachIndexed { index, candidate ->
-            val view = if (index < candidateViewPool.size) candidateViewPool[index]
-                else TextView(this@TitanImeService).apply {
-                    textSize = 18f
-                    setTextColor(android.graphics.Color.BLACK)
-                    setPadding(dp(12), dp(8), dp(12), dp(8))
-                    minimumHeight = dp(48)
-                    gravity = android.view.Gravity.CENTER_VERTICAL
-                    setOnClickListener(candidateClickListener)
-                }.also { candidateViewPool += it }
-            val correction = candidate.id in state.correctionIds
-            view.tag = candidate.id
-            if (state.focusedId == candidate.id) {
-                view.setBackgroundColor(0xffeeeeee.toInt())
-                view.setTypeface(view.typeface, android.graphics.Typeface.BOLD)
-            } else {
-                view.background = null
-                view.setTypeface(null, android.graphics.Typeface.NORMAL)
-            }
-            view.text = candidate.value + (if (correction) "（訂正）" else "")
-            view.contentDescription = candidate.value +
-                if (correction) " 訂正候補 ${candidate.annotation.description}" else " 候補"
-            if (state.focusedId == candidate.id) stripFocusedView = view
-            row.addView(view)
+        host.visibility = if (toolbarRow?.visibility == View.VISIBLE) View.VISIBLE else View.GONE
+        val scroll = ensureCandidateGrid()
+        val height = if (state.layout == CandidateListLayoutPolicy.Layout.EXPANDED) dp(168)
+            else dp(52 * state.visibleRows)
+        if (scroll.layoutParams?.height != height) {
+            scroll.layoutParams = LinearLayout.LayoutParams(-1, height)
+            scroll.requestLayout()
         }
-        if (state.raw != null) {
-            val rawView = stripRawView ?: panelButton("") { commitRawRomaji() }.also { stripRawView = it }
-            rawView.text = "abc: ${state.raw}"
-            rawView.contentDescription = "入力したローマ字で確定: ${state.raw}"
-            row.addView(rawView)
+        val total = candidates.size + if (raw == null) 0 else 1
+        if (syncSelection) {
+            val focused = candidates.indexOfFirst { it.id == CandidatePresentation.focusedId(output) }
+            if (focused >= 0) expandedIndex = focused
         }
-        if (state.preedit.isNotEmpty() && !state.conversion) {
-            val commitView = stripCommitView ?: TextView(this@TitanImeService).apply {
-                setTextColor(android.graphics.Color.DKGRAY)
-                setPadding(dp(12), dp(8), dp(12), dp(8))
-                setOnClickListener { currentInputConnection?.let { ic -> commitComposition(ic) } }
-            }.also { stripCommitView = it }
-            commitView.text = "そのまま：${state.preedit}"
-            row.addView(commitView)
-        }
+        expandedIndex = expandedIndex.coerceIn(0, maxOf(0, total - 1))
+        candidateFooter?.visibility = if (state.footerVisible) View.VISIBLE else View.GONE
+        candidateFooter?.text = candidateFooterText(total)
+        buildCandidateGrid(candidates, raw, total)
+        updateCandidateGridSelection()
+        updateExpandButton(state)
     }
 
-    /** Keep the focused candidate inside the strip's viewport. Runs only
-     * after a rebuild (a rendered-state change), never per plain keystroke
-     * beyond that; with no focused candidate a fresh candidate set starts
-     * from the left edge again. */
-    private fun ensureStripFocusVisible(state: CandidatePresentation.StripState) {
-        val scroller = candidateScroll ?: return
-        scroller.post {
-            if (candidateScroll === scroller) {
-                val focused = stripFocusedView
-                if (focused != null && focused.parent === candidateRow) {
-                    val target = CandidateGrid.revealOffset(focused.left, focused.width,
-                        scroller.width, scroller.scrollX, dp(8))
-                    if (target != scroller.scrollX) scroller.smoothScrollTo(target, 0)
-                } else if (state.focusedId == null && scroller.scrollX != 0) {
-                    scroller.scrollTo(0, 0)
-                }
-            }
+    private fun candidateFooterText(total: Int): String {
+        val keys = if (preferences.segments == "jk" && output.preedit.hasHighlightedPosition()) "Fn+H/L" else "Fn+K/J"
+        return "${expandedIndex + 1}/$total ・ ${keys}で選択・Enterで確定"
+    }
+
+    private fun updateExpandButton(state: CandidateListLayoutPolicy.State) {
+        expandButton?.apply {
+            visibility = if (state.expandToggleVisible && toolbarRow?.visibility == View.VISIBLE) View.VISIBLE else View.GONE
+            text = if (state.layout == CandidateListLayoutPolicy.Layout.EXPANDED) "⌄" else "⌃"
+            contentDescription = if (state.layout == CandidateListLayoutPolicy.Layout.EXPANDED) "候補一覧を閉じる" else "候補一覧を開く"
         }
     }
 
@@ -816,8 +765,11 @@ class TitanImeService : InputMethodService() {
         val rowView = rows.getChildAt(CandidateGrid.rowOf(expandedIndex, gridColumns())) ?: return
         scroll.post {
             if (candidateGridScroll === scroll) {
+                // No slack in the one-row form: the selected row must be fully
+                // visible rather than clipped by a margin.
+                val margin = if (scroll.height <= dp(52)) 0 else dp(4)
                 val target = CandidateGrid.revealOffset(rowView.top, rowView.height,
-                    scroll.height, scroll.scrollY, dp(4))
+                    scroll.height, scroll.scrollY, margin)
                 if (target != scroll.scrollY) scroll.smoothScrollTo(0, target)
             }
         }
@@ -925,22 +877,31 @@ class TitanImeService : InputMethodService() {
         if (directField) return
         if (panel == "candidates") { panel = ""; renderPanel(); refreshStrip(updateVisibility = false); return }
         val candidates = CandidatePresentation.expanded(output)
-        if (candidates.size < 2) return
+        val raw = rawCandidate()
+        val total = candidates.size + if (raw == null) 0 else 1
+        if (total < 2) return
+        val index = expandedIndex
         voice.cancel()
-        expandedIndex = candidates.indexOfFirst { it.id == CandidatePresentation.focusedId(output) }.coerceAtLeast(0)
         panel = "candidates"; renderPanel(); refreshStrip(updateVisibility = false)
+        expandedIndex = index.coerceIn(0, total - 1)
+        renderCandidateList(syncSelection = false)
     }
+    /** Used only when the list is hidden by the toolbar-display setting:
+     * Fn+J/K still opens the expanded list, as before the unified layout. */
     private fun openCandidates(step: CandidateStep) {
         if (directField || preedit.isEmpty()) return
         val candidates = CandidatePresentation.expanded(output)
         if (candidates.size < 2) return
-        val raw = if (preedit.isNotEmpty()) rawRomaji.candidate else null
+        val raw = rawCandidate()
         val total = CandidateNavigationPolicy.count(candidates.size, raw != null)
         val focused = candidates.indexOfFirst { it.id == CandidatePresentation.focusedId(output) }
             .takeIf { it >= 0 }
         voice.cancel()
+        panel = "candidates"
+        renderPanel()
+        refreshStrip(updateVisibility = false)
         expandedIndex = CandidateNavigationPolicy.openIndex(focused, step, total)
-        panel = "candidates"; renderPanel(); refreshStrip(updateVisibility = false)
+        renderCandidateList(syncSelection = false)
     }
     private fun kanaConversionKey(conversion: KanaConversion): MozcKey.SpecialKey = when (conversion) {
         KanaConversion.HIRAGANA -> MozcKey.SpecialKey.F6
@@ -1048,7 +1009,9 @@ class TitanImeService : InputMethodService() {
     }
     private fun renderPanel() {
         updateVoiceButton()
-        expandButton?.apply { text = if (panel == "candidates") "⌄" else "⌃"; contentDescription = if (panel == "candidates") "候補一覧を閉じる" else "候補一覧を開く" }
+        // Closing/opening the panel changes the candidate list height, so the
+        // list is refreshed here as well as in refreshStrip.
+        renderCandidateList(syncSelection = false)
         val view = supportPanel ?: return
         view.removeAllViews()
         if (panel.isEmpty()) return
@@ -1098,21 +1061,6 @@ class TitanImeService : InputMethodService() {
                 item("再度開始") { startVoice() }
             }
             item("キャンセル") { voice.cancel(); panel = ""; renderPanel() }
-        } else if (panel == "candidates" && !directField) {
-            val candidates = CandidatePresentation.expanded(output)
-            val raw = if (preedit.isNotEmpty()) rawRomaji.candidate else null
-            val total = candidates.size + if (raw == null) 0 else 1
-            expandedIndex = expandedIndex.coerceIn(0, maxOf(0, total - 1))
-            // Native IDs remain untouched. The original romaji is one extra
-            // independently committed cell, reachable by physical navigation.
-            // The grid shows 3 rows (9–12 cells) in a fixed-height scroller;
-            // every candidate stays reachable by vertical scrolling or by
-            // tapping its cell directly.
-            val gridScroll = ensureCandidateGrid()
-            buildCandidateGrid(candidates, raw, total)
-            view.addView(gridScroll, LinearLayout.LayoutParams(-1, dp(168)))
-            updateCandidateGridSelection()
-            item("${expandedIndex + 1}/$total ・ ${if (preferences.segments == "jk" && output.preedit.hasHighlightedPosition()) "Fn+H/L" else "Fn+K/J"}で選択・Enterで確定") { }
         } else if (panel == "transform" && !directField) {
             SelectionTransforms.labels.forEachIndexed { index, label ->
                 item((if (index == transformIndex) "▶ " else "") + label) { transformIndex = index; transformSelection() }
@@ -1160,25 +1108,46 @@ class TitanImeService : InputMethodService() {
     }
 
     private fun handlePanel(event: KeyEvent, fn: Boolean): Boolean {
-        if (panel.isEmpty()) return false
-        if (event.keyCode == KeyEvent.KEYCODE_ESCAPE || event.keyCode == KeyEvent.KEYCODE_BACK) { voice.cancel(); panel = ""; renderPanel(); return true }
+        val candidates = CandidatePresentation.expanded(output)
+        val raw = rawCandidate()
+        val total = candidates.size + if (raw == null) 0 else 1
+        val layout = CandidateListLayoutPolicy.decide(directField, panel,
+            output.preedit.hasHighlightedPosition(), candidates.size, raw != null)
+        // Collapsed candidates are not a named panel, but they are still a
+        // list: the same keys navigate it and Enter commits the selected cell.
+        // Only an actually visible collapsed list is handled here so the
+        // toolbar-hidden modes keep their previous "navigation opens it" path.
+        val candidateActive = when (layout.layout) {
+            CandidateListLayoutPolicy.Layout.EXPANDED -> panel == "candidates"
+            CandidateListLayoutPolicy.Layout.COLLAPSED -> panel.isEmpty() && candidateListHost?.visibility == View.VISIBLE
+            CandidateListLayoutPolicy.Layout.HIDDEN -> false
+        }
+        if (event.keyCode == KeyEvent.KEYCODE_ESCAPE || event.keyCode == KeyEvent.KEYCODE_BACK) {
+            if (panel.isNotEmpty()) { voice.cancel(); panel = ""; renderPanel(); return true }
+            return false
+        }
         if (directField) return false
+        if (!candidateActive && panel.isEmpty()) return false
         if (event.isCtrlPressed || event.isAltPressed || event.isMetaPressed) {
-            panel = ""; renderPanel()
+            if (panel.isNotEmpty()) { panel = ""; renderPanel() }
             return false // Preserve existing app shortcut / Titan Alt-text routing.
         }
-        if (panel == "candidates") {
+        if (candidateActive) {
+            if (total == 0) { if (panel == "candidates") { panel = ""; renderPanel() }; return false }
             val alternative = preferences.segments == "jk" && output.preedit.hasHighlightedPosition()
-            val count = CandidateNavigationPolicy.count(CandidatePresentation.expanded(output).size,
-                rawRomaji.candidate != null && preedit.isNotEmpty())
-            if (count == 0) { panel = ""; renderPanel(); return false }
             val step = CandidateNavigationPolicy.step(event.keyCode, fn, event.isShiftPressed, alternative)
             when {
                 event.keyCode == KeyEvent.KEYCODE_ENTER -> { submitExpanded(expandedIndex, explicitCommit = true); return true }
-                step != null -> expandedIndex = CandidateNavigationPolicy.openIndex(expandedIndex, step, count)
+                step != null -> {
+                    if (total < 2) return false
+                    expandedIndex = CandidateNavigationPolicy.openIndex(expandedIndex, step, total)
+                    // Keep the current height: a collapsed list scrolls to the
+                    // selected row instead of expanding on selection movement.
+                    renderCandidateList(syncSelection = false)
+                    return true
+                }
                 else -> return false // Space/segment operations retain native routing.
             }
-            renderPanel(); return true
         }
         if (panel == "transform") {
             when (EditingBindings.direction(event, fn, true) ?: event.keyCode) {
@@ -1214,6 +1183,7 @@ class TitanImeService : InputMethodService() {
 
     private fun applyOutput(ic: InputConnection, result: Output) {
         val wasConversion = output.preedit.hasHighlightedPosition()
+        val wasEmpty = preedit.isEmpty()
         traceRevision++
         traceState { "output consumed=${result.consumed} result=${result.hasResult()} next=${result.preedit.segmentList.sumOf { it.value.length }} window=${result.candidateWindow.candidateCount} all=${result.allCandidateWords.candidatesCount}" }
         selectedReading = null
@@ -1263,6 +1233,7 @@ class TitanImeService : InputMethodService() {
             }
             preedit = next
             output = result
+            if (wasEmpty && next.isNotEmpty()) expandedIndex = 0
             if (result.hasResult() || next.isEmpty()) rawRomaji.invalidate()
         } finally { ic.endBatchEdit(); writingBatch = false; traceState { "endBatch" } }
         updateCandidatesPanelAfterOutput(wasConversion)
@@ -1294,7 +1265,7 @@ class TitanImeService : InputMethodService() {
                 }.coerceAtLeast(0)
                 panel = "candidates"
             }
-            CandidateAutoOpenPolicy.Action.CLOSE -> panel = ""
+            CandidateAutoOpenPolicy.Action.CLOSE -> { panel = ""; renderPanel() }
             CandidateAutoOpenPolicy.Action.NONE -> Unit
         }
     }
