@@ -134,6 +134,10 @@ class SettingsActivity : Activity() {
                 choices("editing_layout", "通常編集の方向キー配置", listOf("hjkl" to "H/L/K/J：左/右/上/下", "wasd" to "A/D/W/S：左/右/上/下"), preferences.editingLayout) { preferences.editingLayout = it }
                 text("Shift併用：範囲選択、Ctrl併用：左右の単語移動。変換中は文節操作を優先。上下・単語移動時は未確定を確定します。直接入力欄は対象外です。")
                 choices("word_delete", "単語削除", listOf("off" to "無効（標準）", "on" to "Fn+BackspaceをCtrl+Backspaceとして送る"), if (preferences.wordDelete) "on" else "off") { preferences.wordDelete = it == "on" }
+                text("修飾キーのトグルロック：修飾キーを単独で押して離すと状態を固定し、もう一度単独で押すと解除します。同時押しは従来通りです。ロック中は候補バーのモード表示の隣に表示されます。")
+                for (modifier in ModifierLockPolicy.Modifier.entries) {
+                    choices(modifier.settingKey, "${modifier.label}のトグルロック", listOf("on" to "有効（標準）", "off" to "無効"), if (preferences.modifierLockEnabled(modifier)) "on" else "off") { preferences.setModifierLockEnabled(modifier, it == "on") }
+                }
             }
             SettingsPage.TWELVE_KEY -> {
                 text(twelveKeyGuide())
@@ -231,6 +235,7 @@ class SettingsActivity : Activity() {
         - , .：ー 、 。を入力。元のローマ字候補をタップすると英字で確定します。
         文節移動：${if (preferences.segments == "jk") "Fn+J/K" else "Fn+H/L"}。文節長変更：Fn+U/O。
         通常編集はQWERTY入力設定のFn＋方向キー配置。Shiftで選択、Ctrlで単語移動。
+        Shift・Alt・SYM・Ctrlは単独で押して離すとトグルロック（QWERTY入力設定で個別に無効化できます）。もう一度単独で押すと解除、入力欄の切替でも解除されます。
         Pは通常の文字入力です。
 
         【共通ツール】

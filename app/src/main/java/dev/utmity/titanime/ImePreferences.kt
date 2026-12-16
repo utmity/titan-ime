@@ -41,6 +41,7 @@ internal class ImePreferences(context: Context) {
     private var cachedShortcutHistory: String? = null
     private var cachedShortcutTransform: String? = null
     private var cachedSegmentBindings: SegmentBindings? = null
+    private val cachedModifierLocks = mutableSetOf<ModifierLockPolicy.Modifier>()
 
     // Held in a field on purpose: SharedPreferences keeps only a weak
     // reference to listeners, so registration alone would not keep it alive.
@@ -85,6 +86,8 @@ internal class ImePreferences(context: Context) {
         cachedShortcutHistory = store.getString("shortcut_history", null)
         cachedShortcutTransform = store.getString("shortcut_transform", null)
         cachedSegmentBindings = null
+        cachedModifierLocks.clear()
+        for (modifier in ModifierLockPolicy.Modifier.entries) reloadModifierLock(modifier)
         loaded = true
     }
 
@@ -124,7 +127,25 @@ internal class ImePreferences(context: Context) {
             "shortcut_language" -> cachedShortcutLanguage = store.getString(key, null)
             "shortcut_history" -> cachedShortcutHistory = store.getString(key, null)
             "shortcut_transform" -> cachedShortcutTransform = store.getString(key, null)
+            else -> ModifierLockPolicy.Modifier.entries
+                .firstOrNull { it.settingKey == key }?.let { reloadModifierLock(it) }
         }
+    }
+
+    private fun reloadModifierLock(modifier: ModifierLockPolicy.Modifier) {
+        if (store.getBoolean(modifier.settingKey, true)) cachedModifierLocks.add(modifier)
+        else cachedModifierLocks.remove(modifier)
+    }
+
+    fun modifierLockEnabled(modifier: ModifierLockPolicy.Modifier): Boolean {
+        ensureLoaded()
+        return modifier in cachedModifierLocks
+    }
+
+    fun setModifierLockEnabled(modifier: ModifierLockPolicy.Modifier, enabled: Boolean) {
+        ensureLoaded()
+        if (enabled) cachedModifierLocks.add(modifier) else cachedModifierLocks.remove(modifier)
+        store.edit().putBoolean(modifier.settingKey, enabled).apply()
     }
 
     var voiceLanguage: String

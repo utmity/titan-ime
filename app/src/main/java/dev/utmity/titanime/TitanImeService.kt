@@ -42,6 +42,10 @@ class TitanImeService : InputMethodService() {
             key in setOf("toggle", "clipboard_key", "transform_key"))
             shortcutProfile = preferences.shortcuts()
         if (key == null || key == "toolbar_mode") refreshStrip()
+        if (key == null || key.startsWith("lock_")) {
+            modifierLock.clear()
+            refreshStrip(updateVisibility = false)
+        }
     }
     private var engine: MozcEngine? = null
     private var inputMode = InputMode.QWERTY
@@ -61,6 +65,15 @@ class TitanImeService : InputMethodService() {
     private var imeSwitcherButton: TextView? = null
     private var customImeSwitcherVisible = false
     private var modeButton: TextView? = null
+    private var lockBadge: TextView? = null
+    private val modifierLock = ModifierLockPolicy()
+    // App-delivery route for presses whose locked meta was injected with
+    // sendKeyEvent: the matching repeats and Up must follow the same route
+    // with the same added bits, even if the latch changes mid-press. Entries
+    // outlive a latch clear; a stale generation only consumes its own
+    // repeats/Up and never sends into the new editor.
+    private data class InjectedPress(val bits: Int, val generation: Long, val downTime: Long)
+    private val injectedKeys = mutableMapOf<Long, InjectedPress>()
     private var microphoneButton: android.widget.ImageButton? = null
     private var expandButton: TextView? = null
     private var expandedIndex = 0
@@ -129,6 +142,97 @@ class TitanImeService : InputMethodService() {
     private val panelDismissedKeys = mutableSetOf<Long>()
     private fun packedKey(deviceId: Int, keyCode: Int) =
         (deviceId.toLong() shl 32) or (keyCode.toLong() and 0xFFFF_FFFFL)
+
+    private fun modifierOf(keyCode: Int): ModifierLockPolicy.Modifier? = when (keyCode) {
+        KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT -> ModifierLockPolicy.Modifier.SHIFT
+        KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_ALT_RIGHT -> ModifierLockPolicy.Modifier.ALT
+        KeyEvent.KEYCODE_SYM -> ModifierLockPolicy.Modifier.SYM
+        KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT -> ModifierLockPolicy.Modifier.CTRL
+        else -> null
+    }
+
+    private fun ModifierLockPolicy.Modifier.metaBit(): Int = when (this) {
+        ModifierLockPolicy.Modifier.SHIFT -> KeyEvent.META_SHIFT_ON
+        ModifierLockPolicy.Modifier.ALT -> KeyEvent.META_ALT_ON
+        ModifierLockPolicy.Modifier.SYM -> KeyEvent.META_SYM_ON
+        ModifierLockPolicy.Modifier.CTRL -> KeyEvent.META_CTRL_ON
+    }
+
+    private fun ModifierLockPolicy.Modifier.physicallyHeld(event: KeyEvent): Boolean = when (this) {
+        ModifierLockPolicy.Modifier.SHIFT -> event.isShiftPressed
+        ModifierLockPolicy.Modifier.ALT -> event.isAltPressed
+        ModifierLockPolicy.Modifier.SYM -> event.isSymPressed
+        ModifierLockPolicy.Modifier.CTRL -> event.isCtrlPressed
+    }
+
+    private fun KeyEvent.withMeta(meta: Int, flags: Int = this.flags): KeyEvent {
+        val normalized = KeyEvent.normalizeMetaState(meta)
+        if (normalized == metaState && flags == this.flags) return this
+        return KeyEvent(downTime, eventTime, action, keyCode, repeatCount,
+            normalized, deviceId, scanCode, flags, source)
+    }
+
+    private fun KeyEvent.lockPhysicalKey() =
+        ModifierLockPolicy.PhysicalKey(deviceId, keyCode, scanCode)
+
+    // Locking is a QWERTY physical-keyboard feature: direct fields (password,
+    // number, etc.) and the twelve-key modes keep their existing routing.
+    private fun lockEligible(): Boolean =
+        !directField && inputMode == InputMode.QWERTY && currentInputStarted
+
+    private fun noteModifierDown(event: KeyEvent) {
+        if (isTitanFn(event)) titanFnDevices.add(event.deviceId)
+        val fnHeld = event.isFunctionPressed || event.deviceId in titanFnDevices
+        val modifier = modifierOf(event.keyCode)?.takeIf {
+            lockEligible() && PhysicalKeyboardPolicy.isTitanKeyboard(event.device) &&
+                preferences.modifierLockEnabled(it)
+        }
+        val anotherHeld = modifier != null && (fnHeld || event.isMetaPressed ||
+            ModifierLockPolicy.Modifier.entries.any {
+                it != modifier && it.physicallyHeld(event)
+            })
+        modifierLock.onDown(event.lockPhysicalKey(), event.downTime,
+            event.repeatCount, modifier, anotherHeld)
+    }
+
+    /** Locked meta bits that are not already physically present on [raw]. */
+    private fun addedLockBits(raw: KeyEvent): Int {
+        if (!modifierLock.anyLocked() || !lockEligible() ||
+            !PhysicalKeyboardPolicy.isTitanKeyboard(raw.device) ||
+            KeyEvent.isModifierKey(raw.keyCode) || isTitanFn(raw) ||
+            raw.keyCode == KeyEvent.KEYCODE_SYM || raw.keyCode == KeyEvent.KEYCODE_FUNCTION ||
+            raw.keyCode == KeyEvent.KEYCODE_ESCAPE || raw.keyCode == KeyEvent.KEYCODE_BACK) return 0
+        var bits = 0
+        for (modifier in ModifierLockPolicy.Modifier.entries) {
+            if (modifierLock.isLocked(modifier) && !modifier.physicallyHeld(raw))
+                bits = bits or modifier.metaBit()
+        }
+        return bits
+    }
+
+    /**
+     * Hand a key the IME did not consume to the app. Returning false lets the
+     * OS deliver the original physical event, whose meta cannot be rewritten,
+     * so a locked key is instead sent explicitly with its synthesized meta
+     * and the original Down (and, via [injectedKeys], its repeats and Up) is
+     * consumed. Without added bits this is exactly the previous behaviour.
+     */
+    private fun deliverToApp(keyCode: Int, raw: KeyEvent, effective: KeyEvent, addedBits: Int): Boolean {
+        var bits = addedBits
+        // Locked SYM must not turn a single-line Enter into a SYM+Enter chord
+        // for the app; multiline fields already handled it as a newline.
+        if ((keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) &&
+            !raw.isSymPressed) bits = bits and KeyEvent.META_SYM_ON.inv()
+        if (bits == 0 || raw.repeatCount != 0) return super.onKeyDown(keyCode, raw)
+        val ic = currentInputConnection ?: return super.onKeyDown(keyCode, raw)
+        val sent = ic.sendKeyEvent(effective.withMeta(raw.metaState or bits,
+            raw.flags or KeyEvent.FLAG_SOFT_KEYBOARD))
+        if (!sent) return super.onKeyDown(keyCode, raw)
+        injectedKeys[packedKey(raw.deviceId, keyCode)] =
+            InjectedPress(bits, inputGeneration, raw.downTime)
+        return true
+    }
+
     private var traceRevision = 0L
     private var writingBatch = false
     private var inputGeneration = 0L
@@ -237,7 +341,18 @@ class TitanImeService : InputMethodService() {
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
         traceLifecycle { "keyUp press=${event.downTime} repeat=${event.repeatCount}" }
         if (isTitanFn(event)) titanFnDevices.remove(event.deviceId)
+        if (modifierLock.onUp(event.lockPhysicalKey(), event.downTime, event.isCanceled))
+            refreshStrip(updateVisibility = false)
         val packed = packedKey(event.deviceId, keyCode)
+        injectedKeys[packed]?.takeIf { it.downTime == event.downTime }?.let { injected ->
+            injectedKeys.remove(packed)
+            if (injected.generation == inputGeneration) {
+                currentInputConnection?.sendKeyEvent(event.withMeta(
+                    event.metaState or injected.bits,
+                    event.flags or KeyEvent.FLAG_SOFT_KEYBOARD))
+            }
+            return true
+        }
         val dismissed = panelDismissedKeys.remove(packed)
         if (consumedKeys.remove(packed) == true || dismissed) return true
         // If the Down never reached this service (or the panel opened between
@@ -265,6 +380,7 @@ class TitanImeService : InputMethodService() {
         output = Output.getDefaultInstance()
         conversionPanelDismissed = false
         titanFnDevices.clear()
+        modifierLock.clear()
         clearPressedKeys()
         // Do not enqueue a hide here: it can arrive after the next editor starts
         // and finish that editor's new composing span. The system owns teardown.
@@ -315,6 +431,7 @@ class TitanImeService : InputMethodService() {
         }
         if (voice.active) voiceStatus = "画面が閉じられたため中止しました"
         voice.cancel()
+        modifierLock.clear()
         imeWindowVisible = false
         inlineBatch?.cancel(); inlineBatch = null; inlineVisible = false
         autofillRow?.removeAllViews()
@@ -334,6 +451,7 @@ class TitanImeService : InputMethodService() {
         // The candidate grid views belong to the previous view hierarchy.
         candidateListHost = null
         candidateFooter = null
+        lockBadge = null
         candidateGridScroll = null
         candidateGridRows = null
         candidateCellPool.clear()
@@ -356,6 +474,15 @@ class TitanImeService : InputMethodService() {
                 }
             }
             addView(modeButton, LinearLayout.LayoutParams(dp(48), -1))
+            lockBadge = TextView(this@TitanImeService).apply {
+                textSize = 12f
+                setTextColor(0xff202124.toInt())
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                gravity = android.view.Gravity.CENTER
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+                visibility = View.GONE
+            }
+            addView(lockBadge, LinearLayout.LayoutParams(-2, -1))
             // The unified candidate list shares this row, where the strip
             // used to be: collapsed it is one row high, expanded it grows
             // the row to the full grid height. No extra row is added.
@@ -448,6 +575,7 @@ class TitanImeService : InputMethodService() {
         output = Output.getDefaultInstance()
         conversionPanelDismissed = false
         titanFnDevices.clear()
+        modifierLock.clear()
         clearPressedKeys()
         val type = attribute?.inputType ?: 0
         val variation = type and InputType.TYPE_MASK_VARIATION
@@ -579,7 +707,7 @@ class TitanImeService : InputMethodService() {
             "compose" -> preedit.isNotEmpty()
             "conversion" -> output.preedit.hasHighlightedPosition()
             else -> true
-        } || panel.isNotEmpty() || inlineVisible || voice.active
+        } || panel.isNotEmpty() || inlineVisible || voice.active || modifierLock.anyLocked()
         toolbarRow?.visibility = if (toolbarNeeded) View.VISIBLE else View.GONE
         toolbarSpacer?.visibility = if (toolbarNeeded) View.VISIBLE else View.GONE
         menuButton?.visibility = if (!directField || inlineVisible) View.VISIBLE else View.GONE
@@ -588,6 +716,14 @@ class TitanImeService : InputMethodService() {
             contentDescription = "${inputMode.status(japanese)}・QWERTYとガラケー入力を切替" +
                 if (inputMode == InputMode.QWERTY) "・長押しで日英切替" else ""
             visibility = if (directField) View.GONE else View.VISIBLE
+        }
+        lockBadge?.apply {
+            val locked = modifierLock.lockedModifiers()
+            visibility = if (locked.isEmpty() || directField) View.GONE else View.VISIBLE
+            val label = locked.joinToString("・") { it.label }
+            if (text.toString() != label) text = label
+            contentDescription = if (locked.isEmpty()) null
+                else "修飾キーロック中：$label"
         }
         updateVoiceButton()
         renderCandidateList(syncSelection = true)
@@ -839,6 +975,7 @@ class TitanImeService : InputMethodService() {
 
     private fun changeInputMode(selected: InputMode, persist: Boolean = true) {
         if (selected == inputMode) return
+        modifierLock.clear()
         voice.cancel()
         currentInputConnection?.let { ic ->
             if (inputMode.usesTwelveKeyTable || inputMode == InputMode.QWERTY) commitComposition(ic)
@@ -870,6 +1007,7 @@ class TitanImeService : InputMethodService() {
         val ic = currentInputConnection ?: return
         voice.cancel()
         if (japanese) commitComposition(ic)
+        modifierLock.clear()
         japanese = !japanese; preferences.japanese = japanese
         publishInputMode()
         panel = ""; renderPanel(); refreshStrip()
@@ -1427,6 +1565,18 @@ class TitanImeService : InputMethodService() {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         traceLifecycle { "keyDown press=${event.downTime} repeat=${event.repeatCount}" }
+        noteModifierDown(event)
+        val packed = packedKey(event.deviceId, keyCode)
+        if (event.repeatCount == 0) injectedKeys.remove(packed) // expire a stale route
+        else injectedKeys[packed]?.takeIf { it.downTime == event.downTime }?.let { injected ->
+            if (injected.generation == inputGeneration) {
+                currentInputConnection?.sendKeyEvent(event.withMeta(
+                    event.metaState or injected.bits,
+                    event.flags or KeyEvent.FLAG_SOFT_KEYBOARD))
+            }
+            consumedKeys[packed] = true
+            return true
+        }
         val consumed = if (handlePanelDismissKey(event)) true else {
             if (voice.active) { voice.cancel(); voiceStatus = ""; panel = ""; renderPanel() }
             handleKey(keyCode, event)
@@ -1438,40 +1588,56 @@ class TitanImeService : InputMethodService() {
         return consumed
     }
 
-    private fun handleKey(keyCode: Int, event: KeyEvent): Boolean {
-        if (isTitanFn(event)) titanFnDevices.add(event.deviceId)
+    private fun handleKey(keyCode: Int, raw: KeyEvent): Boolean {
+        if (isTitanFn(raw)) titanFnDevices.add(raw.deviceId)
         if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0 &&
             !directField && currentInputEditorInfo?.packageName == "dev.utmity.titanime.harness") {
-            android.util.Log.i("TitanImeProbe", "key=$keyCode meta=${event.metaState} japanese=$japanese connected=${currentInputConnection != null}")
+            android.util.Log.i("TitanImeProbe", "key=$keyCode meta=${raw.metaState} japanese=$japanese connected=${currentInputConnection != null}")
         }
-        if (handlePanelDismissKey(event)) return true
-        val ic = currentInputConnection ?: return super.onKeyDown(keyCode, event)
+        if (handlePanelDismissKey(raw)) return true
+        val ic = currentInputConnection ?: return super.onKeyDown(keyCode, raw)
         traceState { "key kind=${when(keyCode) { KeyEvent.KEYCODE_SPACE -> "space"; KeyEvent.KEYCODE_ENTER -> "enter"; else -> "other" }} japanese=$japanese" }
         synchronizeEditor(ic)
-        val fnHeld = event.isFunctionPressed || event.deviceId in titanFnDevices
+        val fnHeld = raw.isFunctionPressed || raw.deviceId in titanFnDevices
         // Leave Android's IME switching chord to the OS, even if an older
-        // preference bound it to an application shortcut.
-        if (SystemImeShortcut.matches(event, fnHeld)) {
+        // preference bound it to an application shortcut. The OS chord and
+        // registered physical shortcuts are matched on the raw event first,
+        // so a latch can never steal or break a physical combination.
+        if (SystemImeShortcut.matches(raw, fnHeld)) {
             if (!directField) {
                 if (inputMode == InputMode.NUMBER_FULL) finishNumeric(ic)
                 else finishForAppKey(ic)
             }
-            return super.onKeyDown(keyCode, event)
+            return super.onKeyDown(keyCode, raw)
         }
-        if (inputMode == InputMode.QWERTY && !directField && shortcutProfile.qwertyLanguage?.matches(event, fnHeld) == true) {
-            if (event.repeatCount == 0) toggleLanguage()
+        if (inputMode == InputMode.QWERTY && !directField && shortcutProfile.qwertyLanguage?.matches(raw, fnHeld) == true) {
+            if (raw.repeatCount == 0) toggleLanguage()
             return true
         }
-        if (!directField && shortcutProfile.language?.matches(event, fnHeld) == true) {
-            if (event.repeatCount == 0 && engine != null && !directField) {
+        if (!directField && shortcutProfile.language?.matches(raw, fnHeld) == true) {
+            if (raw.repeatCount == 0 && engine != null && !directField) {
                 advanceInputMode()
             }
             return true
         }
         // Modifiers alone have no text to commit. Pass their real Down and Up to
         // the app; never synthesize an early Up while the physical key is held.
-        if (KeyEvent.isModifierKey(keyCode) || isTitanFn(event) || keyCode == KeyEvent.KEYCODE_SYM ||
-            keyCode == KeyEvent.KEYCODE_FUNCTION) return super.onKeyDown(keyCode, event)
+        if (KeyEvent.isModifierKey(keyCode) || isTitanFn(raw) || keyCode == KeyEvent.KEYCODE_SYM ||
+            keyCode == KeyEvent.KEYCODE_FUNCTION) return super.onKeyDown(keyCode, raw)
+        // From here the effective event carries any locked meta on top of the
+        // physical meta; with no latch it is the raw event itself.
+        val addedBits = addedLockBits(raw)
+        val event = if (addedBits == 0) raw else raw.withMeta(raw.metaState or addedBits)
+        if (addedBits != 0 && !directField) {
+            if (inputMode == InputMode.QWERTY && shortcutProfile.qwertyLanguage?.matches(event, fnHeld) == true) {
+                if (raw.repeatCount == 0) toggleLanguage()
+                return true
+            }
+            if (shortcutProfile.language?.matches(event, fnHeld) == true) {
+                if (raw.repeatCount == 0 && engine != null) advanceInputMode()
+                return true
+            }
+        }
         // SYM+Enter inserts a literal newline in multiline fields, so chat
         // apps do not treat it as send. Composition is committed first.
         if (SymEnterNewlinePolicy.matches(keyCode, event.isSymPressed,
@@ -1480,11 +1646,13 @@ class TitanImeService : InputMethodService() {
             ic.commitText("\n", 1)
             return true
         }
-        if (!directField && shortcutProfile.history?.matches(event, fnHeld) == true) {
+        if (!directField && (shortcutProfile.history?.matches(raw, fnHeld) == true ||
+                shortcutProfile.history?.matches(event, fnHeld) == true)) {
             if (event.repeatCount == 0) { if (panel == "history") { panel = ""; renderPanel() } else openHistory() }
             return true
         }
-        if (!directField && shortcutProfile.transform?.matches(event, fnHeld) == true) {
+        if (!directField && (shortcutProfile.transform?.matches(raw, fnHeld) == true ||
+                shortcutProfile.transform?.matches(event, fnHeld) == true)) {
             if (event.repeatCount == 0) { if (panel == "transform") { panel = ""; renderPanel() } else openTransforms() }
             return true
         }
@@ -1533,7 +1701,7 @@ class TitanImeService : InputMethodService() {
         val altText = if (event.isAltPressed) PhysicalKeyboardPolicy.altText(event, fnHeld, preferences.altText) else null
         if (event.isCtrlPressed || event.isMetaPressed || (event.isAltPressed && altText == null)) {
             if (japanese && !directField) finishForAppKey(ic)
-            return super.onKeyDown(keyCode, event)
+            return deliverToApp(keyCode, raw, event, addedBits)
         }
         if (japanese && !directField && engine != null && selectedReading != null) {
             val character = event.unicodeChar
@@ -1584,9 +1752,9 @@ class TitanImeService : InputMethodService() {
         }
         if (event.isSymPressed || event.isFunctionPressed || event.deviceId in titanFnDevices) {
             if (japanese && preedit.isNotEmpty()) finishForAppKey(ic)
-            return super.onKeyDown(keyCode, event)
+            return deliverToApp(keyCode, raw, event, addedBits)
         }
-        if (!japanese || directField || engine == null) return super.onKeyDown(keyCode, event)
+        if (!japanese || directField || engine == null) return deliverToApp(keyCode, raw, event, addedBits)
         if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
             if (output.preedit.hasHighlightedPosition()) {
                 moveSegment(if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) MozcKey.SpecialKey.LEFT else MozcKey.SpecialKey.RIGHT,
@@ -1612,7 +1780,7 @@ class TitanImeService : InputMethodService() {
             else -> null
         }
         if (special != null) {
-            if (preedit.isEmpty()) return super.onKeyDown(keyCode, event)
+            if (preedit.isEmpty()) return deliverToApp(keyCode, raw, event, addedBits)
             if (keyCode != KeyEvent.KEYCODE_SPACE && keyCode != KeyEvent.KEYCODE_ENTER)
                 rawRomaji.invalidate()
             if (keyCode == KeyEvent.KEYCODE_ENTER) {
@@ -1649,9 +1817,9 @@ class TitanImeService : InputMethodService() {
             }
             if (preedit.isNotEmpty()) {
                 commitComposition(ic)
-                return super.onKeyDown(keyCode, event)
+                return deliverToApp(keyCode, raw, event, addedBits)
             }
         }
-        return super.onKeyDown(keyCode, event)
+        return deliverToApp(keyCode, raw, event, addedBits)
     }
 }
