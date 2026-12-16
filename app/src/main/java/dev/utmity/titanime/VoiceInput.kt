@@ -42,17 +42,21 @@ internal class VoiceInput(private val context: Context) {
                 if (!gate.accepts(token)) return
                 cancel()
                 if (VoiceLanguagePolicy.retryWithoutSwitch(automatic, error)) {
-                    status("自動切替を利用できないため優先言語で再開します。もう一度話してください")
-                    val retry = gate.token()
+                    // Publish the pending retry before the status callback: the
+                    // service derives the stop button and the cancellation guards
+                    // from active, so the delay must already count as active.
                     retryPending = true
+                    val retry = gate.token()
+                    status("自動切替を利用できないため優先言語で再開します。もう一度話してください")
                     android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
                         if (gate.accepts(retry)) startAttempt(language, false, status, result)
                     }, 300)
-                } else status("音声入力を終了しました（エラー $error）。再度開始できます")
+                } else status("音声入力を終了しました（${VoiceLanguagePolicy.describeError(error)}、コード $error）。再度開始できます")
             }
             override fun onResults(results: Bundle?) {
                 if (!gate.consume(token)) return
-                val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                val text = try { results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() }
+                    catch (_: RuntimeException) { null }
                 cancel()
                 if (!text.isNullOrBlank()) result(text) else status("認識結果がありません")
             }
@@ -73,8 +77,8 @@ internal class VoiceInput(private val context: Context) {
             if (automatic && android.os.Build.VERSION.SDK_INT >= 34) {
                 intent.putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_DETECTION, true)
                     .putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_SWITCH, RecognizerIntent.LANGUAGE_SWITCH_BALANCED)
-                    .putStringArrayListExtra(RecognizerIntent.EXTRA_LANGUAGE_DETECTION_ALLOWED_LANGUAGES, arrayListOf("ja-JP", "en-US"))
-                    .putStringArrayListExtra(RecognizerIntent.EXTRA_LANGUAGE_SWITCH_ALLOWED_LANGUAGES, arrayListOf("ja-JP", "en-US"))
+                    .putStringArrayListExtra(RecognizerIntent.EXTRA_LANGUAGE_DETECTION_ALLOWED_LANGUAGES, arrayListOf(VoiceLanguagePolicy.JAPANESE, VoiceLanguagePolicy.ENGLISH))
+                    .putStringArrayListExtra(RecognizerIntent.EXTRA_LANGUAGE_SWITCH_ALLOWED_LANGUAGES, arrayListOf(VoiceLanguagePolicy.JAPANESE, VoiceLanguagePolicy.ENGLISH))
             }
             service.startListening(intent)
             status(fallbackNotice + "音声入力を開始しています…")
