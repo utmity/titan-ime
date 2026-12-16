@@ -100,8 +100,14 @@ class TitanImeService : InputMethodService() {
     private var transformIndex = 0
     private var currentClipboard: CurrentClipboard = CurrentClipboard.Empty
     private var historyRows: List<ClipboardPanel.Row> = emptyList()
+    // Set when the candidate panel is closed by the user during an active
+    // conversion. A fresh conversion start (non-conversion -> conversion)
+    // resets it; further Space presses in the same conversion must not auto-open.
+    private var conversionPanelDismissed = false
     private var panel = ""
         set(value) {
+            if (field == "candidates" && value != "candidates" && output.preedit.hasHighlightedPosition())
+                conversionPanelDismissed = true
             field = value
             if (value != "history") {
                 currentClipboard = CurrentClipboard.Empty
@@ -133,6 +139,9 @@ class TitanImeService : InputMethodService() {
     // Keys are packed into a Long so the per-keystroke path does not allocate
     // a Pair for every Down/Up.
     private val consumedKeys = mutableMapOf<Long, Boolean>()
+    // Esc/Back presses that closed a panel: their repeats and matching Up are
+    // consumed too, so one held/duplicated dismiss key cannot reach Mozc or the app.
+    private val panelDismissedKeys = mutableSetOf<Long>()
     private fun packedKey(deviceId: Int, keyCode: Int) =
         (deviceId.toLong() shl 32) or (keyCode.toLong() and 0xFFFF_FFFFL)
     private var traceRevision = 0L
@@ -148,6 +157,7 @@ class TitanImeService : InputMethodService() {
                 consumedKeys[packed]?.let { packed to it }
             }
         consumedKeys.clear()
+        panelDismissedKeys.clear()
         carried?.let { consumedKeys[it.first] = it.second }
     }
     // Trace messages are built lazily: with logging disabled (the normal
@@ -242,7 +252,14 @@ class TitanImeService : InputMethodService() {
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
         traceLifecycle { "keyUp press=${event.downTime} repeat=${event.repeatCount}" }
         if (isTitanFn(event)) titanFnDevices.remove(event.deviceId)
-        if (consumedKeys.remove(packedKey(event.deviceId, keyCode)) == true) return true
+        val packed = packedKey(event.deviceId, keyCode)
+        val dismissed = panelDismissedKeys.remove(packed)
+        if (consumedKeys.remove(packed) == true || dismissed) return true
+        // If the Down never reached this service (or the panel opened between
+        // Down and Up), still let Esc/Back dismiss an open panel on Up.
+        if ((keyCode == KeyEvent.KEYCODE_ESCAPE || keyCode == KeyEvent.KEYCODE_BACK) && panel.isNotEmpty()) {
+            voice.cancel(); panel = ""; renderPanel(); return true
+        }
         return super.onKeyUp(keyCode, event)
     }
 
@@ -261,6 +278,7 @@ class TitanImeService : InputMethodService() {
         compositionStart = -1
         selectedReading = null
         output = Output.getDefaultInstance()
+        conversionPanelDismissed = false
         titanFnDevices.clear()
         clearPressedKeys()
         // Do not enqueue a hide here: it can arrive after the next editor starts
@@ -440,6 +458,7 @@ class TitanImeService : InputMethodService() {
         compositionStart = -1
         selectedReading = null
         output = Output.getDefaultInstance()
+        conversionPanelDismissed = false
         titanFnDevices.clear()
         clearPressedKeys()
         val type = attribute?.inputType ?: 0
@@ -554,6 +573,7 @@ class TitanImeService : InputMethodService() {
         compositionStart = -1
         selectedReading = null
         output = Output.getDefaultInstance()
+        conversionPanelDismissed = false
         refreshStrip()
     }
 
@@ -820,6 +840,7 @@ class TitanImeService : InputMethodService() {
             compositionStart = -1
             selectedReading = null
             output = Output.getDefaultInstance()
+            conversionPanelDismissed = false
         } finally { ic.endBatchEdit(); writingBatch = false }
         panel = ""
         renderPanel()
@@ -877,6 +898,7 @@ class TitanImeService : InputMethodService() {
         if (currentInputStarted) startModeSession()
         preedit = ""
         output = Output.getDefaultInstance()
+        conversionPanelDismissed = false
         compositionStart = -1
         selectedReading = null
         rawRomaji.invalidate()
@@ -1191,6 +1213,7 @@ class TitanImeService : InputMethodService() {
     }
 
     private fun applyOutput(ic: InputConnection, result: Output) {
+        val wasConversion = output.preedit.hasHighlightedPosition()
         traceRevision++
         traceState { "output consumed=${result.consumed} result=${result.hasResult()} next=${result.preedit.segmentList.sumOf { it.value.length }} window=${result.candidateWindow.candidateCount} all=${result.allCandidateWords.candidatesCount}" }
         selectedReading = null
@@ -1242,7 +1265,38 @@ class TitanImeService : InputMethodService() {
             output = result
             if (result.hasResult() || next.isEmpty()) rawRomaji.invalidate()
         } finally { ic.endBatchEdit(); writingBatch = false; traceState { "endBatch" } }
+        updateCandidatesPanelAfterOutput(wasConversion)
         refreshStrip()
+    }
+
+    /**
+     * Opening the panel happens once, on the output that starts conversion,
+     * not in refreshStrip: refreshStrip runs for unrelated UI updates and would
+     * otherwise reopen a manually closed panel or reset the selection on every
+     * output. The panel stays open and refreshStrip's existing panel branch
+     * follows Mozc's focused candidate for subsequent Space presses.
+     */
+    private fun updateCandidatesPanelAfterOutput(wasConversion: Boolean) {
+        val conversion = output.preedit.hasHighlightedPosition()
+        if (!conversion) conversionPanelDismissed = false
+        val candidates = CandidatePresentation.expanded(output)
+        when (CandidateAutoOpenPolicy.decide(
+            directField = directField,
+            panel = panel,
+            wasConversion = wasConversion,
+            conversion = conversion,
+            candidateCount = candidates.size,
+            conversionPanelDismissed = conversionPanelDismissed
+        )) {
+            CandidateAutoOpenPolicy.Action.OPEN -> {
+                expandedIndex = candidates.indexOfFirst {
+                    it.id == CandidatePresentation.focusedId(output)
+                }.coerceAtLeast(0)
+                panel = "candidates"
+            }
+            CandidateAutoOpenPolicy.Action.CLOSE -> panel = ""
+            CandidateAutoOpenPolicy.Action.NONE -> Unit
+        }
     }
 
     /** An editor may normalize setComposingText without changing selection or
@@ -1269,6 +1323,7 @@ class TitanImeService : InputMethodService() {
         compositionStart = -1
         selectedReading = null
         output = Output.getDefaultInstance()
+        conversionPanelDismissed = false
         engine?.start()
         refreshStrip()
         return false
@@ -1297,6 +1352,7 @@ class TitanImeService : InputMethodService() {
         compositionStart = -1
         selectedReading = null
         output = Output.getDefaultInstance()
+        conversionPanelDismissed = false
         refreshStrip()
     }
 
@@ -1377,10 +1433,32 @@ class TitanImeService : InputMethodService() {
         return true
     }
 
+    /**
+     * Esc/Back dismissal runs before voice handling, shortcut routing, the
+     * input-connection check and handlePanel. A panel close must not depend on
+     * an active InputConnection or be intercepted by an earlier shortcut, and
+     * repeats of the same press are consumed so Esc does not then cancel the
+     * kept conversion through Mozc routing.
+     */
+    private fun handlePanelDismissKey(event: KeyEvent): Boolean {
+        if (event.keyCode != KeyEvent.KEYCODE_ESCAPE && event.keyCode != KeyEvent.KEYCODE_BACK) return false
+        val packed = packedKey(event.deviceId, event.keyCode)
+        if (event.repeatCount > 0 && packed in panelDismissedKeys) return true
+        if (event.repeatCount == 0) panelDismissedKeys.remove(packed)
+        if (panel.isEmpty()) return false
+        panelDismissedKeys.add(packed)
+        voice.cancel()
+        panel = ""
+        renderPanel()
+        return true
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         traceLifecycle { "keyDown press=${event.downTime} repeat=${event.repeatCount}" }
-        if (voice.active) { voice.cancel(); voiceStatus = ""; panel = ""; renderPanel() }
-        val consumed = handleKey(keyCode, event)
+        val consumed = if (handlePanelDismissKey(event)) true else {
+            if (voice.active) { voice.cancel(); voiceStatus = ""; panel = ""; renderPanel() }
+            handleKey(keyCode, event)
+        }
         traceLifecycle { "keyHandled press=${event.downTime} consumed=$consumed" }
         val key = packedKey(event.deviceId, keyCode)
         consumedKeys[key] = if (event.repeatCount == 0) consumed
@@ -1394,6 +1472,7 @@ class TitanImeService : InputMethodService() {
             !directField && currentInputEditorInfo?.packageName == "dev.utmity.titanime.harness") {
             android.util.Log.i("TitanImeProbe", "key=$keyCode meta=${event.metaState} japanese=$japanese connected=${currentInputConnection != null}")
         }
+        if (handlePanelDismissKey(event)) return true
         val ic = currentInputConnection ?: return super.onKeyDown(keyCode, event)
         traceState { "key kind=${when(keyCode) { KeyEvent.KEYCODE_SPACE -> "space"; KeyEvent.KEYCODE_ENTER -> "enter"; else -> "other" }} japanese=$japanese" }
         synchronizeEditor(ic)

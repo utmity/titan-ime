@@ -31,9 +31,21 @@ With a non-empty composition and at least two candidates, Fn+J (next), Fn+K
 moved one step from the focused candidate. When the segment profile is J/K and a
 segment is highlighted, movement switches to Fn+H/L exactly like the open panel.
 Without a composition, or with fewer than two candidates, these keys keep their
-existing cursor/editor meaning. Enter, Escape/Back, Space and segment operations
-in an open panel are unchanged. Movement wraps and counts the raw-romaji row as
+existing cursor/editor meaning. Movement wraps and counts the raw-romaji row as
 the final candidate.
+
+The panel also opens automatically on the output that starts conversion (Space
+transitions the reading to a highlighted segment with at least two candidates),
+selecting Mozc's focused candidate. Prediction-only typing does not auto-open
+it. Further Space presses keep native candidate routing while the panel stays
+open and its selection follows the focused candidate. Enter commits and closes
+the panel; ending or cancelling conversion closes it too. Esc/Back while the
+panel is open closes only the panel and keeps the conversion; with no panel,
+Esc keeps its existing Mozc routing (back to reading). Closing the candidate
+panel manually during conversion suppresses auto-open for the rest of that
+conversion; only a fresh conversion start auto-opens again, and Fn+J/K still
+reopens it. Esc/Back dismissal is checked before input-connection, shortcut and
+voice handling, and repeats/Up of a dismissing press are consumed.
 
 During composition or conversion, Sym+F (digit-6 position), Sym+Z (digit-7
 position), Sym+X (digit-8 position), Sym+C (digit-9 position) and Sym+Q
