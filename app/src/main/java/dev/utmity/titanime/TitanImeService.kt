@@ -358,7 +358,7 @@ class TitanImeService : InputMethodService() {
             addView(modeButton, LinearLayout.LayoutParams(dp(48), -1))
             // The candidate strip shared this row before; it is gone. A
             // flexible spacer keeps the remaining toolbar buttons together.
-            addView(View(this@TitanImeService), LinearLayout.LayoutParams(0, -1, 1f))
+            addView(View(this@TitanImeService), LinearLayout.LayoutParams(0, 0, 1f))
             expandButton = panelButton("⌃") { toggleCandidates() }.apply { gravity = android.view.Gravity.CENTER }
             addView(expandButton, LinearLayout.LayoutParams(dp(48), -1))
             microphoneButton = android.widget.ImageButton(this@TitanImeService).apply {
