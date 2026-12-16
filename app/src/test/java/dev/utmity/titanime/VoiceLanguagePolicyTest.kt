@@ -16,4 +16,18 @@ class VoiceLanguagePolicyTest {
         }
         for (error in listOf(1, 2, 6, 7, 9)) assertFalse(VoiceLanguagePolicy.retryWithoutSwitch(true, error))
     }
+    @Test fun everyKnownErrorCodeHasGuidance() {
+        for (error in 1..14) assertTrue("error $error", VoiceLanguagePolicy.describeError(error).isNotBlank())
+        assertEquals("音声が検出されませんでした", VoiceLanguagePolicy.describeError(6))
+        assertEquals("音声を認識できませんでした", VoiceLanguagePolicy.describeError(7))
+        assertEquals("リクエストが多すぎます。しばらく待って再試行してください", VoiceLanguagePolicy.describeError(10))
+        assertEquals("不明なエラー", VoiceLanguagePolicy.describeError(999))
+        assertNotEquals(VoiceLanguagePolicy.describeError(6), VoiceLanguagePolicy.describeError(999))
+    }
+    @Test fun languageTagsUsedByPolicyMatchDetectionAllowList() {
+        assertEquals("ja-JP", VoiceLanguagePolicy.JAPANESE)
+        assertEquals("en-US", VoiceLanguagePolicy.ENGLISH)
+        assertEquals(VoiceLanguagePolicy.JAPANESE, VoiceLanguagePolicy.primary("ja", "en-GB"))
+        assertEquals(VoiceLanguagePolicy.ENGLISH, VoiceLanguagePolicy.primary("en", "ja-JP"))
+    }
 }
