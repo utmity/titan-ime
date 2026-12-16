@@ -3,6 +3,7 @@ package dev.utmity.titanime
 import android.inputmethodservice.InputMethodService
 import android.text.InputType
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -46,6 +47,10 @@ class TitanImeService : InputMethodService() {
             modifierLock.clear()
             refreshStrip(updateVisibility = false)
         }
+        if (key == null || key == "swipe_probe") {
+            if (!preferences.swipeProbe) probeText = ""
+            refreshStrip(updateVisibility = false)
+        }
     }
     private var engine: MozcEngine? = null
     private var inputMode = InputMode.QWERTY
@@ -66,6 +71,14 @@ class TitanImeService : InputMethodService() {
     private var customImeSwitcherVisible = false
     private var modeButton: TextView? = null
     private var lockBadge: TextView? = null
+    // Keyboard-surface swipe probe (observation only, see probeMotion):
+    // latest event summary shown under the toolbar row. Removed once the
+    // on-device event route is known.
+    private var probeLabel: TextView? = null
+    private var probeText = ""
+    private var probeDownX = 0f
+    private var probeDownY = 0f
+    private var probeMoveCount = 0
     private val modifierLock = ModifierLockPolicy()
     // App-delivery route for presses whose locked meta was injected with
     // sendKeyEvent: the matching repeats and Up must follow the same route
@@ -339,6 +352,7 @@ class TitanImeService : InputMethodService() {
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        probeKey("UP", keyCode, event)
         traceLifecycle { "keyUp press=${event.downTime} repeat=${event.repeatCount}" }
         if (isTitanFn(event)) titanFnDevices.remove(event.deviceId)
         if (modifierLock.onUp(event.lockPhysicalKey(), event.downTime, event.isCanceled))
@@ -446,12 +460,27 @@ class TitanImeService : InputMethodService() {
 
     // A compact input view is used instead of the candidates-only window, which
     // this device clips to the navigation bar when no software input view exists.
-    override fun onCreateInputView(): View = LinearLayout(this).apply {
+    // Observation-only root for the keyboard-surface swipe probe: dispatch
+    // is logged, then the event continues exactly as before. Never consume
+    // differently here; candidate taps and toolbar buttons depend on it.
+    private inner class ProbeInputRoot : LinearLayout(this@TitanImeService) {
+        override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+            probeMotion("T", event)
+            return super.dispatchTouchEvent(event)
+        }
+        override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+            probeMotion("G", event)
+            return super.dispatchGenericMotionEvent(event)
+        }
+    }
+
+    override fun onCreateInputView(): View = ProbeInputRoot().apply {
         inlineBatch?.cancel(); inlineBatch = null; inlineVisible = false
         // The candidate grid views belong to the previous view hierarchy.
         candidateListHost = null
         candidateFooter = null
         lockBadge = null
+        probeLabel = null
         candidateGridScroll = null
         candidateGridRows = null
         candidateCellPool.clear()
@@ -517,6 +546,16 @@ class TitanImeService : InputMethodService() {
         }
         toolbarRow = bar
         addView(bar, LinearLayout.LayoutParams(-1, -2))
+        probeLabel = TextView(this@TitanImeService).apply {
+            textSize = 11f
+            setTextColor(0xff5f6368.toInt())
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(2), dp(12), dp(2))
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            visibility = View.GONE
+        }
+        addView(probeLabel, LinearLayout.LayoutParams(-1, -2))
         // Below the toolbar row only the expanded-state footer remains; the
         // grid itself lives inside the toolbar row.
         candidateListHost = LinearLayout(this@TitanImeService).apply {
@@ -702,12 +741,60 @@ class TitanImeService : InputMethodService() {
         engine?.key(event.build())?.let { applyOutput(ic, it) }
     }
 
+    // --- Keyboard-surface swipe probe (observation only) ---
+    // Records event routing metadata only: no text, candidates or composed
+    // content. The summary goes to the strip label and Logcat so the route
+    // (touch / generic motion / DPAD key / nothing) can be read on device.
+
+    private fun probeShow(summary: String) {
+        probeText = summary
+        android.util.Log.i("TitanImeProbe", "swipe $summary")
+        // Update the label directly: refreshStrip would re-render the
+        // candidate list on every MOVE. Visibility is refreshStrip's job,
+        // except that a hidden toolbar must not hide the probe readout.
+        probeLabel?.let { label ->
+            label.text = summary
+            label.visibility = View.VISIBLE
+        }
+        if (toolbarRow?.visibility != View.VISIBLE) refreshStrip(updateVisibility = false)
+    }
+
+    private fun probeMotion(kind: String, event: MotionEvent) {
+        if (!preferences.swipeProbe) return
+        val action = MotionEvent.actionToString(event.actionMasked)
+        if (kind == "T") {
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                probeDownX = event.x
+                probeDownY = event.y
+                probeMoveCount = 0
+            }
+            if (event.actionMasked == MotionEvent.ACTION_MOVE) probeMoveCount++
+            probeShow("T $action n=$probeMoveCount src=${event.source} dev=${event.deviceId}" +
+                " tool=${event.getToolType(0)} ptr=${event.pointerCount}" +
+                " x=${event.x.toInt()} y=${event.y.toInt()}" +
+                " dx=${(event.x - probeDownX).toInt()} dy=${(event.y - probeDownY).toInt()}" +
+                " meta=${event.metaState}")
+        } else {
+            probeShow("G $action src=${event.source} dev=${event.deviceId}" +
+                " h=${event.getAxisValue(MotionEvent.AXIS_HSCROLL)}" +
+                " v=${event.getAxisValue(MotionEvent.AXIS_VSCROLL)}" +
+                " x=${event.x.toInt()} y=${event.y.toInt()} meta=${event.metaState}")
+        }
+    }
+
+    private fun probeKey(action: String, keyCode: Int, event: KeyEvent) {
+        if (!preferences.swipeProbe) return
+        probeShow("K $action code=$keyCode scan=${event.scanCode} meta=${event.metaState}" +
+            " rep=${event.repeatCount} src=${event.source} dev=${event.deviceId}")
+    }
+
     private fun refreshStrip(updateVisibility: Boolean = true) {
         val toolbarNeeded = when (preferences.toolbarMode) {
             "compose" -> preedit.isNotEmpty()
             "conversion" -> output.preedit.hasHighlightedPosition()
             else -> true
-        } || panel.isNotEmpty() || inlineVisible || voice.active || modifierLock.anyLocked()
+        } || panel.isNotEmpty() || inlineVisible || voice.active || modifierLock.anyLocked() ||
+            preferences.swipeProbe
         toolbarRow?.visibility = if (toolbarNeeded) View.VISIBLE else View.GONE
         toolbarSpacer?.visibility = if (toolbarNeeded) View.VISIBLE else View.GONE
         menuButton?.visibility = if (!directField || inlineVisible) View.VISIBLE else View.GONE
@@ -724,6 +811,11 @@ class TitanImeService : InputMethodService() {
             if (text.toString() != label) text = label
             contentDescription = if (locked.isEmpty()) null
                 else "修飾キーロック中：$label"
+        }
+        probeLabel?.apply {
+            visibility = if (preferences.swipeProbe) View.VISIBLE else View.GONE
+            val label = probeText.ifEmpty { "probe: (no event yet)" }
+            if (text.toString() != label) text = label
         }
         updateVoiceButton()
         renderCandidateList(syncSelection = true)
@@ -1564,6 +1656,7 @@ class TitanImeService : InputMethodService() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        probeKey("DOWN", keyCode, event)
         traceLifecycle { "keyDown press=${event.downTime} repeat=${event.repeatCount}" }
         noteModifierDown(event)
         val packed = packedKey(event.deviceId, keyCode)

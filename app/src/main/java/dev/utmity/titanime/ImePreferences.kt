@@ -30,6 +30,7 @@ internal class ImePreferences(context: Context) {
     private var cachedPrediction = true
     private var cachedCorrection = true
     private var cachedLearning = true
+    private var cachedSwipeProbe = true
     private var cachedToggle = "fn"
     private var cachedSegments = "hl"
     private var cachedInputMode = InputMode.QWERTY
@@ -75,6 +76,7 @@ internal class ImePreferences(context: Context) {
         cachedPrediction = store.getBoolean("prediction", true)
         cachedCorrection = store.getBoolean("correction", true)
         cachedLearning = store.getBoolean("learning", true)
+        cachedSwipeProbe = store.getBoolean("swipe_probe", true)
         cachedToggle = store.getString("toggle", "fn") ?: "fn"
         cachedSegments = store.getString("segments", "hl") ?: "hl"
         cachedInputMode = InputMode.restore(store.getString("input_mode", null))
@@ -110,6 +112,7 @@ internal class ImePreferences(context: Context) {
             "prediction" -> cachedPrediction = store.getBoolean(key, true)
             "correction" -> cachedCorrection = store.getBoolean(key, true)
             "learning" -> cachedLearning = store.getBoolean(key, true)
+            "swipe_probe" -> cachedSwipeProbe = store.getBoolean(key, true)
             "toggle" -> cachedToggle = store.getString(key, "fn") ?: "fn"
             "segments" -> {
                 cachedSegments = store.getString(key, "hl") ?: "hl"
@@ -181,6 +184,11 @@ internal class ImePreferences(context: Context) {
     var learning: Boolean
         get() { ensureLoaded(); return cachedLearning }
         set(value) { cachedLearning = value; store.edit().putBoolean("learning", value).apply() }
+    // Keyboard-surface swipe probe (observation only). Default on for the
+    // on-device check; remove with the probe once the event route is known.
+    var swipeProbe: Boolean
+        get() { ensureLoaded(); return cachedSwipeProbe }
+        set(value) { cachedSwipeProbe = value; store.edit().putBoolean("swipe_probe", value).apply() }
     var toggle: String
         get() { ensureLoaded(); return cachedToggle }
         set(value) { cachedToggle = value; store.edit().putString("toggle", value).apply() }
