@@ -83,6 +83,9 @@ class TitanImeService : InputMethodService() {
     // on-device event route is known.
     private var probeLabel: TextView? = null
     private var probeText = ""
+    // Last swipe decision line, re-shown on gesture end so the generic
+    // motion readout for ACTION_UP does not erase the evidence.
+    private var lastSwipeDiagnostic = ""
     private var probeDownX = 0f
     private var probeDownY = 0f
     private var probeMoveCount = 0
@@ -826,6 +829,27 @@ class TitanImeService : InputMethodService() {
             " rep=${event.repeatCount} src=${event.source} dev=${event.deviceId}")
     }
 
+    // Swipe/Enter decision diagnostics, inside the existing probe setting.
+    // Lengths and flags only, never text: one on-device swipe at a text
+    // boundary must show whether this service dispatched anything (and
+    // with which modifier snapshot), so movement that still happens with
+    // allowed=0 can be attributed to the OS keyboard-surface assistant
+    // injecting its own DPAD/scroll in parallel, which no IME consumption
+    // can stop.
+    private fun probeSwipe(summary: String) {
+        if (!preferences.swipeProbe) return
+        lastSwipeDiagnostic = summary
+        probeShow(summary)
+    }
+
+    private fun probeEnter(route: String) {
+        if (!preferences.swipeProbe) return
+        probeShow("ENTER route=$route reading=${enterCommitsReading()}" +
+            " conv=${output.preedit.hasHighlightedPosition()}" +
+            " explicit=${candidateSelectionExplicit()} panel=$panel idx=$expandedIndex" +
+            " preedit=${preedit.length}")
+    }
+
     // --- Keyboard-surface swipe cursor movement ---
     // On-device (2026-12-17): swiping the key surface arrives here as
     // GenericMotion ACTION_MOVE / ACTION_UP with source 1048584 (vendor
@@ -846,18 +870,31 @@ class TitanImeService : InputMethodService() {
             currentInputStarted && preedit.isEmpty() && panel.isEmpty() && !voice.active &&
             !output.preedit.hasHighlightedPosition()
 
+    // While swipe is enabled in a QWERTY field this service owns the key
+    // surface: consume its motion even when the current state (composing,
+    // panel, voice, direct field) cannot act on it, so the gesture cannot
+    // fall through to OS scrolling/focus navigation past a text boundary.
+    // With the feature off, or outside QWERTY, routing is unchanged.
+    private fun swipeOwnsSurface(): Boolean =
+        preferences.swipeEnabled && inputMode == InputMode.QWERTY && currentInputStarted
+
     private fun handleSwipeMotion(event: MotionEvent): Boolean {
         if (event.source != KEYBOARD_SURFACE_SOURCE) return false
         val action = event.actionMasked
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
             val wasActive = swipePolicy != null
             resetSwipe()
-            return wasActive && swipeEligible()
+            if (lastSwipeDiagnostic.isNotEmpty()) probeSwipe(lastSwipeDiagnostic)
+            return wasActive && swipeEligible() || swipeOwnsSurface()
         }
         if (action != MotionEvent.ACTION_MOVE && action != MotionEvent.ACTION_DOWN) return false
         if (!swipeEligible()) {
+            probeSwipe("SW ineligible en=${preferences.swipeEnabled} direct=$directField" +
+                " mode=$inputMode started=$currentInputStarted preedit=${preedit.length}" +
+                " panel=$panel voice=${voice.active}" +
+                " hl=${output.preedit.hasHighlightedPosition()}")
             resetSwipe()
-            return false
+            return swipeOwnsSurface()
         }
         val timedOut = swipeLastEventTime != 0L &&
             event.eventTime - swipeLastEventTime > SWIPE_TIMEOUT_MS
@@ -874,13 +911,18 @@ class TitanImeService : InputMethodService() {
             swipeSym = KeyEvent.KEYCODE_SYM in heldModifierKeys ||
                 event.metaState and KeyEvent.META_SYM_ON != 0 ||
                 modifierLock.isLocked(ModifierLockPolicy.Modifier.SYM)
+            probeSwipe("SW start shift=$swipeShift sym=$swipeSym" +
+                " lockShift=${modifierLock.isLocked(ModifierLockPolicy.Modifier.SHIFT)}" +
+                " lockSym=${modifierLock.isLocked(ModifierLockPolicy.Modifier.SYM)}" +
+                " held=$heldModifierKeys meta=${event.metaState}" +
+                " dt=${if (swipeLastEventTime == 0L) -1 else event.eventTime - swipeLastEventTime}")
             if (swipeShift && swipeSym) {
-                // Word/paragraph selection semantics are undefined in v1;
-                // leave the whole gesture to the OS instead of consuming
-                // part of it.
+                // Word/paragraph selection semantics are undefined in v1.
+                // Consume without acting: leaving it to the OS moved the
+                // cursor without the locked modifiers and past boundaries.
                 swipeRejected = true
                 swipeLastEventTime = event.eventTime
-                return false
+                return true
             }
             val step = SwipeStepPolicy.stepForSensitivity(
                 preferences.swipeSensitivityPercent)
@@ -903,7 +945,7 @@ class TitanImeService : InputMethodService() {
         }
         if (swipeRejected) {
             swipeLastEventTime = event.eventTime
-            return false
+            return true
         }
         val policy = swipePolicy ?: return false
         val dx = event.x - swipeLastX
@@ -938,10 +980,19 @@ class TitanImeService : InputMethodService() {
         // is asynchronous and the selection does not update between
         // presses in the same batch. If the boundary cannot be read at
         // all, dispatch nothing rather than risk the focus.
-        val boundary = swipeBoundaryTexts(ic) ?: return
+        val boundary = swipeBoundaryTexts(ic)
+        if (boundary == null) {
+            probeSwipe("SW steps axis=${steps.axis} req=${steps.count}" +
+                " shift=$swipeShift sym=$swipeSym src=none allowed=0")
+            return
+        }
         val count = SwipeBoundaryPolicy.allowedSteps(
             steps.axis, steps.count, swipeShift,
-            boundary.first, boundary.second, boundary.third)
+            boundary.before, boundary.selected, boundary.after)
+        probeSwipe("SW steps axis=${steps.axis} req=${steps.count}" +
+            " shift=$swipeShift sym=$swipeSym src=${boundary.source}" +
+            " before=${boundary.before.length} sel=${boundary.selected.length}" +
+            " after=${boundary.after.length} allowed=$count")
         if (count == 0) return
         val keyCode = when (steps.axis) {
             SwipeStepPolicy.Axis.X ->
@@ -974,7 +1025,12 @@ class TitanImeService : InputMethodService() {
      * when neither route can read the editor; the caller then dispatches
      * nothing.
      */
-    private fun swipeBoundaryTexts(ic: InputConnection): Triple<String, String, String>? {
+    private data class BoundaryTexts(
+        val before: String, val selected: String, val after: String,
+        val source: String,
+    )
+
+    private fun swipeBoundaryTexts(ic: InputConnection): BoundaryTexts? {
         val snapshot = ic.getExtractedText(
             android.view.inputmethod.ExtractedTextRequest(), 0)
         val text = snapshot?.text?.toString()
@@ -984,15 +1040,15 @@ class TitanImeService : InputMethodService() {
             snapshot.selectionEnd in 0..text.length) {
             val lo = minOf(snapshot.selectionStart, snapshot.selectionEnd)
             val hi = maxOf(snapshot.selectionStart, snapshot.selectionEnd)
-            return Triple(text.substring(0, lo), text.substring(lo, hi),
-                text.substring(hi))
+            return BoundaryTexts(text.substring(0, lo), text.substring(lo, hi),
+                text.substring(hi), "snapshot")
         }
         val before = ic.getTextBeforeCursor(SWIPE_BOUNDARY_PROBE, 0)?.toString()
             ?: return null
         val after = ic.getTextAfterCursor(SWIPE_BOUNDARY_PROBE, 0)?.toString()
             ?: return null
         val selected = ic.getSelectedText(0)?.toString() ?: ""
-        return Triple(before, selected, after)
+        return BoundaryTexts(before, selected, after, "probe")
     }
 
     /**
@@ -1028,6 +1084,8 @@ class TitanImeService : InputMethodService() {
      * means no movement at all; there is no DPAD fallback for the same batch.
      */
     private fun moveByWordOrParagraph(ic: InputConnection, steps: SwipeStepPolicy.Steps) {
+        probeSwipe("SW steps axis=${steps.axis} req=${steps.count}" +
+            " shift=$swipeShift sym=$swipeSym src=sym")
         val snapshot = ic.getExtractedText(
             android.view.inputmethod.ExtractedTextRequest(), 0) ?: return
         val text = snapshot.text?.toString() ?: return
@@ -1698,6 +1756,7 @@ class TitanImeService : InputMethodService() {
             val step = CandidateNavigationPolicy.step(event.keyCode, fn, event.isShiftPressed, alternative)
             when {
                 event.keyCode == KeyEvent.KEYCODE_ENTER -> {
+                    probeEnter("panel")
                     // A prediction the user never selected must not be
                     // submitted by Enter; commit the hiragana reading.
                     if (enterCommitsReading()) {
@@ -2218,6 +2277,7 @@ class TitanImeService : InputMethodService() {
             if (keyCode != KeyEvent.KEYCODE_SPACE && keyCode != KeyEvent.KEYCODE_ENTER)
                 rawRomaji.invalidate()
             if (keyCode == KeyEvent.KEYCODE_ENTER) {
+                probeEnter("mozc")
                 commitComposition(ic)
                 return true
             }
