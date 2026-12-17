@@ -25,6 +25,7 @@ private const val SWIPE_BOUNDARY_PROBE = 4096
 // OS-injected for the probe history.
 private const val PROBE_HISTORY_LINES = 8
 private const val PROBE_KEY_WINDOW_MS = 500L
+private const val DPAD_FALLBACK_QUIET_MS = 2000L
 
 /** Physical routing belongs here; Japanese composition and conversion belong to Mozc. */
 class TitanImeService : InputMethodService() {
@@ -93,13 +94,14 @@ class TitanImeService : InputMethodService() {
     // service memory only and is deliberately not cleared on window
     // hidden / input finished, so it can be read when the IME next opens.
     private val probeHistory = ArrayDeque<String>()
+    private val probeHistoryKeys = ArrayDeque<String>()
+    private val probeHistoryCounts = mutableMapOf<String, Int>()
+    private val probeHistorySeqs = mutableMapOf<String, Int>()
     private var probeSeq = 0
-    private var probeLastKey = ""
-    private var probeLastDisplay = ""
-    private var probeRepeat = 1
     // Event time of the latest keyboard-surface motion, for attributing
     // key events that arrive during a swipe or just after it ends.
     private var lastSwipeMotionAt = 0L
+    private var dpadFallbackWordCount = 0
     private var probeDownX = 0f
     private var probeDownY = 0f
     private var probeMoveCount = 0
@@ -820,10 +822,10 @@ class TitanImeService : InputMethodService() {
 
     private fun clearProbeHistory() {
         probeHistory.clear()
+        probeHistoryKeys.clear()
+        probeHistoryCounts.clear()
+        probeHistorySeqs.clear()
         probeSeq = 0
-        probeLastKey = ""
-        probeLastDisplay = ""
-        probeRepeat = 1
     }
 
     // Append one diagnostic line to the retained history. Consecutive
@@ -841,18 +843,36 @@ class TitanImeService : InputMethodService() {
     ) {
         if (!preferences.swipeProbe) return
         android.util.Log.i("TitanImeProbe", "swipe $summary")
-        if (collapseKey == probeLastKey && probeHistory.isNotEmpty()) {
-            probeRepeat++
-            if (replaceOnCollapse) probeLastDisplay = summary
-            probeHistory.removeLast()
-            probeHistory.addLast("#$probeSeq $probeLastDisplay x$probeRepeat")
+        // Collapse by key anywhere in the retained history, not only
+        // consecutively: alternating K consumed lines for different DPAD
+        // codes (19/21/22) each broke the other's run and filled all
+        // eight lines on device, evicting every SW decision line. A
+        // repeated key updates its line in place and moves it to the
+        // bottom, so each kind of line survives exactly once.
+        val existing = probeHistoryKeys.indexOf(collapseKey)
+        if (existing >= 0) {
+            val count = (probeHistoryCounts[collapseKey] ?: 1) + 1
+            probeHistoryCounts[collapseKey] = count
+            val seq = probeHistorySeqs[collapseKey] ?: ++probeSeq
+            val display = if (replaceOnCollapse) summary
+                else probeHistory.elementAt(existing)
+                    .substringAfter(' ').replace(Regex(" x\\d+$"), "")
+            probeHistory.removeAt(existing)
+            probeHistoryKeys.removeAt(existing)
+            probeHistory.addLast("#$seq $display x$count")
+            probeHistoryKeys.addLast(collapseKey)
         } else {
             probeSeq++
-            probeRepeat = 1
-            probeLastKey = collapseKey
-            probeLastDisplay = summary
+            probeHistorySeqs[collapseKey] = probeSeq
+            probeHistoryCounts[collapseKey] = 1
             probeHistory.addLast("#$probeSeq $summary")
-            while (probeHistory.size > PROBE_HISTORY_LINES) probeHistory.removeFirst()
+            probeHistoryKeys.addLast(collapseKey)
+            while (probeHistory.size > PROBE_HISTORY_LINES) {
+                probeHistory.removeFirst()
+                val evicted = probeHistoryKeys.removeFirst()
+                probeHistoryCounts.remove(evicted)
+                probeHistorySeqs.remove(evicted)
+            }
         }
         // Update the label directly: refreshStrip would re-render the
         // candidate list on every event. Visibility is refreshStrip's job,
@@ -888,15 +908,15 @@ class TitanImeService : InputMethodService() {
                 " h=${event.getAxisValue(MotionEvent.AXIS_HSCROLL)}" +
                 " v=${event.getAxisValue(MotionEvent.AXIS_VSCROLL)}" +
                 " x=${event.x.toInt()} y=${event.y.toInt()} meta=${event.metaState}")
-            // Gesture end is the one raw-motion line worth retaining: it
-            // brackets the SW decision lines of the same gesture.
-            if (event.source == KEYBOARD_SURFACE_SOURCE &&
-                (event.actionMasked == MotionEvent.ACTION_UP ||
-                    event.actionMasked == MotionEvent.ACTION_CANCEL)) {
-                probeRecord("G $action src=${event.source} dev=${event.deviceId}" +
-                    " x=${event.x.toInt()} y=${event.y.toInt()} meta=${event.metaState}",
-                    collapseKey = "G end", replaceOnCollapse = true)
-            }
+            // Retain motion arrival itself, aggregated per source/action:
+            // on device the history showed only K consumed lines with
+            // dt=-1 (no keyboard-surface motion ever seen), so whether
+            // GenericMotion reaches this view at all, and with which
+            // source, must be readable without Logcat.
+            probeRecord("G motion $action src=${event.source} dev=${event.deviceId}" +
+                " x=${event.x.toInt()} y=${event.y.toInt()} meta=${event.metaState}",
+                collapseKey = "G motion src=${event.source} $action",
+                replaceOnCollapse = true)
         }
     }
 
@@ -942,11 +962,57 @@ class TitanImeService : InputMethodService() {
             sinceMotionMs = sinceMotion)
         if (!consume) return false
         consumedInjectedDpad[packed] = event.downTime
+        maybeDpadFallbackStep(keyCode, event, sinceMotion)
         probeRecord("K consumed DOWN code=$keyCode scan=${event.scanCode}" +
             " meta=${event.metaState} rep=${event.repeatCount} src=${event.source}" +
             " dev=${event.deviceId} dt=${sinceMotion ?: -1}",
             collapseKey = "K consumed code=$keyCode")
         return true
+    }
+
+    // Fallback movement when the assistant's GenericMotion never reaches
+    // this view: on device (2026-12-18) the history showed only K
+    // consumed lines with dt=-1, i.e. lastSwipeMotionAt was still 0 and
+    // no keyboard-surface motion had ever arrived, while the injected
+    // DPAD keys arrived reliably. Consuming those keys without acting
+    // left the cursor dead. When no motion has been seen recently, each
+    // injected DPAD press is therefore replayed as one IME-controlled
+    // step through the same boundary-clamped route as a motion step, so
+    // boundary and Shift-selection semantics still hold. When motion is
+    // arriving (seen within the window) this stays off and the motion
+    // route alone moves the cursor, avoiding double movement.
+    private fun maybeDpadFallbackStep(keyCode: Int, event: KeyEvent, sinceMotion: Long?) {
+        if (event.repeatCount > 0) return
+        if (sinceMotion != null && sinceMotion in -PROBE_KEY_WINDOW_MS..DPAD_FALLBACK_QUIET_MS) return
+        if (!swipeEligible()) return
+        swipeShift = KeyEvent.KEYCODE_SHIFT_LEFT in heldModifierKeys ||
+            KeyEvent.KEYCODE_SHIFT_RIGHT in heldModifierKeys ||
+            modifierLock.isLocked(ModifierLockPolicy.Modifier.SHIFT)
+        swipeSym = KeyEvent.KEYCODE_SYM in heldModifierKeys ||
+            modifierLock.isLocked(ModifierLockPolicy.Modifier.SYM)
+        swipeCtrl = KeyEvent.KEYCODE_CTRL_LEFT in heldModifierKeys ||
+            KeyEvent.KEYCODE_CTRL_RIGHT in heldModifierKeys ||
+            modifierLock.isLocked(ModifierLockPolicy.Modifier.CTRL)
+        swipeAlt = false
+        if (swipeShift && (swipeSym || swipeCtrl)) return
+        val steps = when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_LEFT -> SwipeStepPolicy.Steps(SwipeStepPolicy.Axis.X, -1)
+            KeyEvent.KEYCODE_DPAD_RIGHT -> SwipeStepPolicy.Steps(SwipeStepPolicy.Axis.X, 1)
+            KeyEvent.KEYCODE_DPAD_UP -> SwipeStepPolicy.Steps(SwipeStepPolicy.Axis.Y, -1)
+            KeyEvent.KEYCODE_DPAD_DOWN -> SwipeStepPolicy.Steps(SwipeStepPolicy.Axis.Y, 1)
+            else -> return
+        }
+        // Word/paragraph steps are much larger than character steps, and
+        // the assistant injects many DPAD presses per gesture, so replay
+        // only every fourth press on that route.
+        if (swipeSym || swipeCtrl) {
+            dpadFallbackWordCount++
+            if (dpadFallbackWordCount % 4 != 1) return
+        } else dpadFallbackWordCount = 0
+        probeSwipe("SW dpad-fallback code=$keyCode shift=$swipeShift" +
+            " sym=$swipeSym ctrl=$swipeCtrl sinceMotion=${sinceMotion ?: -1}",
+            collapseKey = "SW dpad-fallback code=$keyCode", replaceOnCollapse = true)
+        executeSwipeSteps(steps)
     }
 
     // Matching Up of a consumed injected press. Consumed unconditionally
@@ -1019,7 +1085,13 @@ class TitanImeService : InputMethodService() {
         preferences.swipeEnabled && inputMode == InputMode.QWERTY && currentInputStarted
 
     private fun handleSwipeMotion(event: MotionEvent): Boolean {
-        if (event.source != KEYBOARD_SURFACE_SOURCE) return false
+        if (event.source != KEYBOARD_SURFACE_SOURCE) {
+            probeSwipe("SW drop src=${event.source}" +
+                " action=${MotionEvent.actionToString(event.actionMasked)}",
+                collapseKey = "SW drop src=${event.source}",
+                replaceOnCollapse = true)
+            return false
+        }
         lastSwipeMotionAt = event.eventTime
         val action = event.actionMasked
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
@@ -1029,7 +1101,12 @@ class TitanImeService : InputMethodService() {
             // gesture-end G line recorded by probeMotion brackets them.
             return wasActive && swipeEligible() || swipeOwnsSurface()
         }
-        if (action != MotionEvent.ACTION_MOVE && action != MotionEvent.ACTION_DOWN) return false
+        if (action != MotionEvent.ACTION_MOVE && action != MotionEvent.ACTION_DOWN) {
+            probeSwipe("SW drop action=${MotionEvent.actionToString(action)}" +
+                " src=${event.source}",
+                collapseKey = "SW drop action", replaceOnCollapse = true)
+            return false
+        }
         if (!swipeEligible()) {
             probeSwipe("SW ineligible en=${preferences.swipeEnabled} direct=$directField" +
                 " mode=$inputMode started=$currentInputStarted preedit=${preedit.length}" +
