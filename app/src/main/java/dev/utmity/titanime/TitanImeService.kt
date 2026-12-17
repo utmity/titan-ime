@@ -20,6 +20,11 @@ private const val KEYBOARD_SURFACE_SOURCE = 1048584
 private const val SWIPE_TIMEOUT_MS = 250L
 private const val SWIPE_MAX_EXTRACTED = 16384
 private const val SWIPE_BOUNDARY_PROBE = 4096
+// Retained probe diagnostic lines shown under the toolbar row, and how
+// long after keyboard-surface motion a key event still counts as possibly
+// OS-injected for the probe history.
+private const val PROBE_HISTORY_LINES = 8
+private const val PROBE_KEY_WINDOW_MS = 500L
 
 /** Physical routing belongs here; Japanese composition and conversion belong to Mozc. */
 class TitanImeService : InputMethodService() {
@@ -55,7 +60,7 @@ class TitanImeService : InputMethodService() {
         if (key == null || key == "swipe_enabled" || key == "swipe_sensitivity" ||
             key == "swipe_acceleration") resetSwipe()
         if (key == null || key == "swipe_probe") {
-            if (!preferences.swipeProbe) probeText = ""
+            if (!preferences.swipeProbe) clearProbeHistory()
             refreshStrip(updateVisibility = false)
         }
     }
@@ -82,10 +87,18 @@ class TitanImeService : InputMethodService() {
     // latest event summary shown under the toolbar row. Removed once the
     // on-device event route is known.
     private var probeLabel: TextView? = null
-    private var probeText = ""
-    // Last swipe decision line, re-shown on gesture end so the generic
-    // motion readout for ACTION_UP does not erase the evidence.
-    private var lastSwipeDiagnostic = ""
+    // Diagnostic history, newest last: a single transient line was
+    // unreadable on device, and a boundary swipe throws focus (and the
+    // IME window) away before the line can be read. The history lives in
+    // service memory only and is deliberately not cleared on window
+    // hidden / input finished, so it can be read when the IME next opens.
+    private val probeHistory = ArrayDeque<String>()
+    private var probeSeq = 0
+    private var probeLastSummary = ""
+    private var probeRepeat = 1
+    // Event time of the latest keyboard-surface motion, for attributing
+    // key events that arrive during a swipe or just after it ends.
+    private var lastSwipeMotionAt = 0L
     private var probeDownX = 0f
     private var probeDownY = 0f
     private var probeMoveCount = 0
@@ -589,11 +602,13 @@ class TitanImeService : InputMethodService() {
         probeLabel = TextView(this@TitanImeService).apply {
             textSize = 11f
             setTextColor(0xff5f6368.toInt())
+            typeface = android.graphics.Typeface.MONOSPACE
             gravity = android.view.Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(2), dp(12), dp(2))
-            maxLines = 1
+            maxLines = PROBE_HISTORY_LINES
             ellipsize = android.text.TextUtils.TruncateAt.END
-            visibility = View.GONE
+            text = probeHistoryText()
+            visibility = if (preferences.swipeProbe) View.VISIBLE else View.GONE
         }
         addView(probeLabel, LinearLayout.LayoutParams(-1, -2))
         // Below the toolbar row only the expanded-state footer remains; the
@@ -787,14 +802,39 @@ class TitanImeService : InputMethodService() {
     // content. The summary goes to the strip label and Logcat so the route
     // (touch / generic motion / DPAD key / nothing) can be read on device.
 
-    private fun probeShow(summary: String) {
-        probeText = summary
+    private fun probeHistoryText(): String =
+        if (probeHistory.isEmpty()) "probe: (no event yet)"
+        else probeHistory.joinToString("\n")
+
+    private fun clearProbeHistory() {
+        probeHistory.clear()
+        probeSeq = 0
+        probeLastSummary = ""
+        probeRepeat = 1
+    }
+
+    // Append one diagnostic line to the retained history. Consecutive
+    // duplicates (e.g. SW ineligible on every MOVE) collapse into a repeat
+    // count instead of evicting the lines that matter.
+    private fun probeRecord(summary: String) {
+        if (!preferences.swipeProbe) return
         android.util.Log.i("TitanImeProbe", "swipe $summary")
+        if (summary == probeLastSummary && probeHistory.isNotEmpty()) {
+            probeRepeat++
+            probeHistory.removeLast()
+            probeHistory.addLast("#$probeSeq $summary x$probeRepeat")
+        } else {
+            probeSeq++
+            probeRepeat = 1
+            probeLastSummary = summary
+            probeHistory.addLast("#$probeSeq $summary")
+            while (probeHistory.size > PROBE_HISTORY_LINES) probeHistory.removeFirst()
+        }
         // Update the label directly: refreshStrip would re-render the
-        // candidate list on every MOVE. Visibility is refreshStrip's job,
+        // candidate list on every event. Visibility is refreshStrip's job,
         // except that a hidden toolbar must not hide the probe readout.
         probeLabel?.let { label ->
-            label.text = summary
+            label.text = probeHistoryText()
             label.visibility = View.VISIBLE
         }
         if (toolbarRow?.visibility != View.VISIBLE) refreshStrip(updateVisibility = false)
@@ -810,23 +850,45 @@ class TitanImeService : InputMethodService() {
                 probeMoveCount = 0
             }
             if (event.actionMasked == MotionEvent.ACTION_MOVE) probeMoveCount++
-            probeShow("T $action n=$probeMoveCount src=${event.source} dev=${event.deviceId}" +
+            // Raw touch/motion stays in Logcat only: recording every MOVE
+            // would evict the decision lines from the retained history.
+            android.util.Log.i("TitanImeProbe", "T $action n=$probeMoveCount" +
+                " src=${event.source} dev=${event.deviceId}" +
                 " tool=${event.getToolType(0)} ptr=${event.pointerCount}" +
                 " x=${event.x.toInt()} y=${event.y.toInt()}" +
                 " dx=${(event.x - probeDownX).toInt()} dy=${(event.y - probeDownY).toInt()}" +
                 " meta=${event.metaState}")
         } else {
-            probeShow("G $action src=${event.source} dev=${event.deviceId}" +
+            android.util.Log.i("TitanImeProbe", "G $action src=${event.source}" +
+                " dev=${event.deviceId}" +
                 " h=${event.getAxisValue(MotionEvent.AXIS_HSCROLL)}" +
                 " v=${event.getAxisValue(MotionEvent.AXIS_VSCROLL)}" +
                 " x=${event.x.toInt()} y=${event.y.toInt()} meta=${event.metaState}")
+            // Gesture end is the one raw-motion line worth retaining: it
+            // brackets the SW decision lines of the same gesture.
+            if (event.source == KEYBOARD_SURFACE_SOURCE &&
+                (event.actionMasked == MotionEvent.ACTION_UP ||
+                    event.actionMasked == MotionEvent.ACTION_CANCEL)) {
+                probeRecord("G $action src=${event.source} dev=${event.deviceId}" +
+                    " x=${event.x.toInt()} y=${event.y.toInt()} meta=${event.metaState}")
+            }
         }
     }
 
     private fun probeKey(action: String, keyCode: Int, event: KeyEvent) {
-        if (!preferences.swipeProbe) return
-        probeShow("K $action code=$keyCode scan=${event.scanCode} meta=${event.metaState}" +
-            " rep=${event.repeatCount} src=${event.source} dev=${event.deviceId}")
+        if (!preferences.swipeProbe || event.repeatCount > 0) return
+        // Only keys during a swipe or within PROBE_KEY_WINDOW_MS after the
+        // latest keyboard-surface motion: those are the candidates for OS
+        // injection arriving over the key route. Ordinary typing must not
+        // fill the history. This service's own synthetic DPAD pairs go to
+        // the app via sendKeyEvent and do not come back through here.
+        val duringSwipe = swipePolicy != null || swipeRejected
+        val sinceMotion = if (lastSwipeMotionAt == 0L) -1L
+            else event.eventTime - lastSwipeMotionAt
+        if (!duringSwipe && sinceMotion !in 0..PROBE_KEY_WINDOW_MS) return
+        probeRecord("K $action code=$keyCode scan=${event.scanCode} meta=${event.metaState}" +
+            " rep=${event.repeatCount} src=${event.source} dev=${event.deviceId}" +
+            " sw=$duringSwipe dt=$sinceMotion")
     }
 
     // Swipe/Enter decision diagnostics, inside the existing probe setting.
@@ -837,14 +899,12 @@ class TitanImeService : InputMethodService() {
     // injecting its own DPAD/scroll in parallel, which no IME consumption
     // can stop.
     private fun probeSwipe(summary: String) {
-        if (!preferences.swipeProbe) return
-        lastSwipeDiagnostic = summary
-        probeShow(summary)
+        probeRecord(summary)
     }
 
     private fun probeEnter(route: String) {
         if (!preferences.swipeProbe) return
-        probeShow("ENTER route=$route reading=${enterCommitsReading()}" +
+        probeRecord("ENTER route=$route reading=${enterCommitsReading()}" +
             " conv=${output.preedit.hasHighlightedPosition()}" +
             " explicit=${candidateSelectionExplicit()} panel=$panel idx=$expandedIndex" +
             " preedit=${preedit.length}")
@@ -880,11 +940,13 @@ class TitanImeService : InputMethodService() {
 
     private fun handleSwipeMotion(event: MotionEvent): Boolean {
         if (event.source != KEYBOARD_SURFACE_SOURCE) return false
+        lastSwipeMotionAt = event.eventTime
         val action = event.actionMasked
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
             val wasActive = swipePolicy != null
             resetSwipe()
-            if (lastSwipeDiagnostic.isNotEmpty()) probeSwipe(lastSwipeDiagnostic)
+            // The decision lines stay in the retained probe history; the
+            // gesture-end G line recorded by probeMotion brackets them.
             return wasActive && swipeEligible() || swipeOwnsSurface()
         }
         if (action != MotionEvent.ACTION_MOVE && action != MotionEvent.ACTION_DOWN) return false
@@ -1183,7 +1245,7 @@ class TitanImeService : InputMethodService() {
         }
         probeLabel?.apply {
             visibility = if (preferences.swipeProbe) View.VISIBLE else View.GONE
-            val label = probeText.ifEmpty { "probe: (no event yet)" }
+            val label = probeHistoryText()
             if (text.toString() != label) text = label
         }
         updateVoiceButton()
