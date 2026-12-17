@@ -19,6 +19,7 @@ import org.mozc.android.inputmethod.japanese.protobuf.ProtoCommands.KeyEvent as 
 private const val KEYBOARD_SURFACE_SOURCE = 1048584
 private const val SWIPE_TIMEOUT_MS = 250L
 private const val SWIPE_MAX_EXTRACTED = 16384
+private const val SWIPE_BOUNDARY_PROBE = 4096
 
 /** Physical routing belongs here; Japanese composition and conversion belong to Mozc. */
 class TitanImeService : InputMethodService() {
@@ -923,24 +924,68 @@ class TitanImeService : InputMethodService() {
             moveByWordOrParagraph(ic, steps)
             return
         }
+        // Never dispatch DPAD past the text boundary: at the first/last
+        // character or line the app may read it as focus navigation and
+        // drop focus from the editor (cursor vanishes). The batch is
+        // clamped by the remaining distance read once, because dispatch
+        // is asynchronous and the selection does not update between
+        // presses in the same batch. If the boundary cannot be read at
+        // all, dispatch nothing rather than risk the focus.
+        val boundary = swipeBoundaryTexts(ic) ?: return
+        val count = SwipeBoundaryPolicy.allowedSteps(
+            steps.axis, steps.count, swipeShift,
+            boundary.first, boundary.second, boundary.third)
+        if (count == 0) return
         val keyCode = when (steps.axis) {
             SwipeStepPolicy.Axis.X ->
-                if (steps.count > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
+                if (count > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
             SwipeStepPolicy.Axis.Y ->
-                if (steps.count > 0) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP
+                if (count > 0) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP
         }
         if (swipeShift && steps.axis == SwipeStepPolicy.Axis.X &&
-            extendSelectionHorizontally(ic, steps.count)) return
+            extendSelectionHorizontally(ic, count)) return
         val meta = if (swipeShift) KeyEvent.META_SHIFT_ON else 0
         val now = android.os.SystemClock.uptimeMillis()
         // Synthetic DPAD pairs go straight to the app and are never entered
         // in injectedKeys, which tracks physical presses only.
-        repeat(kotlin.math.abs(steps.count)) {
+        repeat(kotlin.math.abs(count)) {
             ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0,
                 meta, -1, 0, KeyEvent.FLAG_SOFT_KEYBOARD, android.view.InputDevice.SOURCE_KEYBOARD))
             ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0,
                 meta, -1, 0, KeyEvent.FLAG_SOFT_KEYBOARD, android.view.InputDevice.SOURCE_KEYBOARD))
         }
+    }
+
+    /**
+     * Text around the selection for boundary clamping, as
+     * (before selection start, selected, after selection end). Prefers a
+     * verified full extracted-text snapshot, the same standard as the SYM
+     * route. When that cannot be trusted (partial extraction, offset,
+     * oversized text), falls back to a bounded before/after-cursor probe:
+     * truncation only under-counts the remaining distance, so clamping
+     * stays conservative and long documents keep working. Returns null
+     * when neither route can read the editor; the caller then dispatches
+     * nothing.
+     */
+    private fun swipeBoundaryTexts(ic: InputConnection): Triple<String, String, String>? {
+        val snapshot = ic.getExtractedText(
+            android.view.inputmethod.ExtractedTextRequest(), 0)
+        val text = snapshot?.text?.toString()
+        if (snapshot != null && text != null && snapshot.startOffset == 0 &&
+            snapshot.partialStartOffset < 0 && text.length <= SWIPE_MAX_EXTRACTED &&
+            snapshot.selectionStart in 0..text.length &&
+            snapshot.selectionEnd in 0..text.length) {
+            val lo = minOf(snapshot.selectionStart, snapshot.selectionEnd)
+            val hi = maxOf(snapshot.selectionStart, snapshot.selectionEnd)
+            return Triple(text.substring(0, lo), text.substring(lo, hi),
+                text.substring(hi))
+        }
+        val before = ic.getTextBeforeCursor(SWIPE_BOUNDARY_PROBE, 0)?.toString()
+            ?: return null
+        val after = ic.getTextAfterCursor(SWIPE_BOUNDARY_PROBE, 0)?.toString()
+            ?: return null
+        val selected = ic.getSelectedText(0)?.toString() ?: ""
+        return Triple(before, selected, after)
     }
 
     /**
