@@ -177,6 +177,8 @@ class SettingsActivity : Activity() {
                 choices("toolbar_mode", "候補バーの表示", listOf("always" to "通常時も表示", "compose" to "入力・変換中のみ表示", "conversion" to "変換中のみ表示"), preferences.toolbarMode) { preferences.toolbarMode = it }
                 text("バーを隠している間も物理キーで入力できます。変換中やメニュー表示中は必要に応じてバーが現れます。")
                 choices("prediction", "入力中の予測候補", listOf("on" to "予測変換オン", "off" to "予測変換オフ"), if (preferences.prediction) "on" else "off") { preferences.prediction = it == "on" }
+                text("予測候補が出ているだけの状態でEnterを押したときの確定内容です。変換（Space）や候補の明示的な選択をした後のEnterは、選択中の候補を確定します。")
+                choices("enter_commits_reading", "予測中のEnter確定", listOf("reading" to "ひらがなのまま確定（標準）", "candidate" to "候補の先頭を確定"), if (preferences.enterCommitsReading) "reading" else "candidate") { preferences.enterCommitsReading = it == "reading" }
                 choices("correction", "Mozc標準の訂正候補（自動置換なし）", listOf("on" to "訂正候補オン", "off" to "訂正候補オフ"), if (preferences.correction) "on" else "off") { preferences.correction = it == "on" }
                 text("訂正オンでは濁点・半濁点・小書きかなの違いも候補検索に含めます。元の読みは「そのまま」で確定できます。一般的な脱字や隣接キーの打ち間違いには未対応です。")
                 choices("learning", "端末内の変換学習", listOf("on" to "変換学習オン", "off" to "変換学習オフ"), if (preferences.learning) "on" else "off") { preferences.learning = it == "on" }

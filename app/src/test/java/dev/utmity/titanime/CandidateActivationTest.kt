@@ -36,4 +36,24 @@ class CandidateActivationTest {
             CandidateActivation.action(converted = false, explicitCommit = true)
         )
     }
+
+    @Test fun enterOnUnselectedPredictionCommitsReading() {
+        assertTrue(CandidateActivation.enterCommitsReading(
+            converted = false, explicitSelection = false, readingDefault = true))
+    }
+
+    @Test fun enterAfterExplicitSelectionCommitsCandidate() {
+        assertFalse(CandidateActivation.enterCommitsReading(
+            converted = false, explicitSelection = true, readingDefault = true))
+    }
+
+    @Test fun enterDuringConversionCommitsCandidate() {
+        assertFalse(CandidateActivation.enterCommitsReading(
+            converted = true, explicitSelection = false, readingDefault = true))
+    }
+
+    @Test fun readingDefaultOffRestoresPredictionSubmit() {
+        assertFalse(CandidateActivation.enterCommitsReading(
+            converted = false, explicitSelection = false, readingDefault = false))
+    }
 }

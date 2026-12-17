@@ -111,6 +111,13 @@ class TitanImeService : InputMethodService() {
     private var microphoneButton: android.widget.ImageButton? = null
     private var expandButton: TextView? = null
     private var expandedIndex = 0
+    // The preedit for which the user explicitly moved the candidate
+    // selection (Fn+J/K navigation). Enter on a mere prediction commits
+    // the hiragana reading unless this matches the current preedit, so
+    // typing more (which changes the preedit) clears the explicit choice.
+    private var candidateSelectionExplicitFor: String? = null
+    private fun candidateSelectionExplicit(): Boolean =
+        preedit.isNotEmpty() && candidateSelectionExplicitFor == preedit
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
     private var supportPanel: LinearLayout? = null
     // Unified candidate grid: one reusable ScrollView whose cells are pooled.
@@ -1182,8 +1189,18 @@ class TitanImeService : InputMethodService() {
 
     private fun candidateFooterText(total: Int): String {
         val keys = if (preferences.segments == "jk" && output.preedit.hasHighlightedPosition()) "Fn+H/L" else "Fn+K/J"
+        if (enterCommitsReading()) return "Enterでひらがな確定・${keys}で候補選択"
         return "${expandedIndex + 1}/$total ・ ${keys}で選択・Enterで確定"
     }
+
+    /** Enter right now would commit the typed reading, not a candidate:
+     * prediction state, no explicit selection, setting enabled. */
+    private fun enterCommitsReading(): Boolean = japanese && selectedReading == null &&
+        CandidateActivation.enterCommitsReading(
+            converted = output.preedit.hasHighlightedPosition(),
+            explicitSelection = candidateSelectionExplicit(),
+            readingDefault = preferences.enterCommitsReading
+        )
 
     private fun updateExpandButton(state: CandidateListLayoutPolicy.State) {
         expandButton?.apply {
@@ -1291,8 +1308,12 @@ class TitanImeService : InputMethodService() {
      * not a rebuild) and scroll the selected row into the grid's viewport. */
     private fun updateCandidateGridSelection() {
         candidateCellPool.getOrNull(candidateGridSelected)?.let { styleCandidateCell(it, false) }
-        candidateCellPool.getOrNull(expandedIndex)?.let { styleCandidateCell(it, true) }
-        candidateGridSelected = expandedIndex
+        // While Enter would commit the hiragana reading, no prediction is
+        // selected; styling the first one would claim otherwise.
+        val selected = if (enterCommitsReading()) -1 else expandedIndex
+        candidateCellPool.getOrNull(selected)?.let { styleCandidateCell(it, true) }
+        candidateGridSelected = selected
+        if (selected < 0) return
         val scroll = candidateGridScroll ?: return
         val rows = candidateGridRows ?: return
         val rowView = rows.getChildAt(CandidateGrid.rowOf(expandedIndex, gridColumns())) ?: return
@@ -1437,7 +1458,9 @@ class TitanImeService : InputMethodService() {
         panel = "candidates"
         renderPanel()
         refreshStrip(updateVisibility = false)
-        expandedIndex = CandidateNavigationPolicy.openIndex(focused, step, total)
+        expandedIndex = CandidateNavigationPolicy.openIndex(
+            if (enterCommitsReading()) null else focused, step, total)
+        candidateSelectionExplicitFor = preedit
         renderCandidateList(syncSelection = false)
     }
     private fun kanaConversionKey(conversion: KanaConversion): MozcKey.SpecialKey = when (conversion) {
@@ -1674,10 +1697,20 @@ class TitanImeService : InputMethodService() {
             val alternative = preferences.segments == "jk" && output.preedit.hasHighlightedPosition()
             val step = CandidateNavigationPolicy.step(event.keyCode, fn, event.isShiftPressed, alternative)
             when {
-                event.keyCode == KeyEvent.KEYCODE_ENTER -> { submitExpanded(expandedIndex, explicitCommit = true); return true }
+                event.keyCode == KeyEvent.KEYCODE_ENTER -> {
+                    // A prediction the user never selected must not be
+                    // submitted by Enter; commit the hiragana reading.
+                    if (enterCommitsReading()) {
+                        panel = ""; renderPanel()
+                        currentInputConnection?.let { commitComposition(it) }
+                    } else submitExpanded(expandedIndex, explicitCommit = true)
+                    return true
+                }
                 step != null -> {
                     if (total < 2) return false
-                    expandedIndex = CandidateNavigationPolicy.openIndex(expandedIndex, step, total)
+                    expandedIndex = CandidateNavigationPolicy.openIndex(
+                        if (enterCommitsReading()) null else expandedIndex, step, total)
+                    candidateSelectionExplicitFor = preedit
                     // Keep the current height: a collapsed list scrolls to the
                     // selected row instead of expanding on selection movement.
                     renderCandidateList(syncSelection = false)

@@ -28,6 +28,7 @@ internal class ImePreferences(context: Context) {
     private var cachedWordDelete = false
     private var cachedAltText = true
     private var cachedPrediction = true
+    private var cachedEnterCommitsReading = true
     private var cachedCorrection = true
     private var cachedLearning = true
     private var cachedSwipeProbe = true
@@ -77,6 +78,7 @@ internal class ImePreferences(context: Context) {
         cachedWordDelete = store.getBoolean("word_delete", false)
         cachedAltText = store.getBoolean("alt_text", true)
         cachedPrediction = store.getBoolean("prediction", true)
+        cachedEnterCommitsReading = store.getBoolean("enter_commits_reading", true)
         cachedCorrection = store.getBoolean("correction", true)
         cachedLearning = store.getBoolean("learning", true)
         cachedSwipeProbe = store.getBoolean("swipe_probe", true)
@@ -116,6 +118,7 @@ internal class ImePreferences(context: Context) {
             "word_delete" -> cachedWordDelete = store.getBoolean(key, false)
             "alt_text" -> cachedAltText = store.getBoolean(key, true)
             "prediction" -> cachedPrediction = store.getBoolean(key, true)
+            "enter_commits_reading" -> cachedEnterCommitsReading = store.getBoolean(key, true)
             "correction" -> cachedCorrection = store.getBoolean(key, true)
             "learning" -> cachedLearning = store.getBoolean(key, true)
             "swipe_probe" -> cachedSwipeProbe = store.getBoolean(key, true)
@@ -187,6 +190,12 @@ internal class ImePreferences(context: Context) {
     var prediction: Boolean
         get() { ensureLoaded(); return cachedPrediction }
         set(value) { cachedPrediction = value; store.edit().putBoolean("prediction", value).apply() }
+    // Enter while only prediction candidates are showing commits the typed
+    // hiragana reading instead of the first prediction. Default on; turning
+    // it off restores submitting the focused prediction with Enter.
+    var enterCommitsReading: Boolean
+        get() { ensureLoaded(); return cachedEnterCommitsReading }
+        set(value) { cachedEnterCommitsReading = value; store.edit().putBoolean("enter_commits_reading", value).apply() }
     var correction: Boolean
         get() { ensureLoaded(); return cachedCorrection }
         set(value) { cachedCorrection = value; store.edit().putBoolean("correction", value).apply() }

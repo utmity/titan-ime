@@ -21,4 +21,20 @@ internal object CandidateActivation {
         explicitCommit -> Action.HIGHLIGHT_AND_COMMIT
         else -> Action.SUBMIT_SEGMENT
     }
+
+    /**
+     * Whether Enter commits the typed reading (hiragana) instead of the
+     * focused candidate. Prediction candidates are only suggestions: the
+     * first one is often a kanji the user never asked for, so an Enter
+     * pressed without explicitly selecting a candidate must not submit it.
+     * Once conversion has started, or the user has moved the selection
+     * themselves, Enter commits the selected candidate as before. The
+     * reading default can be turned off in settings to restore the old
+     * "Enter submits the first prediction" behavior.
+     */
+    fun enterCommitsReading(
+        converted: Boolean,
+        explicitSelection: Boolean,
+        readingDefault: Boolean
+    ): Boolean = readingDefault && !converted && !explicitSelection
 }
