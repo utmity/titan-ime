@@ -197,6 +197,10 @@ class TitanImeService : InputMethodService() {
     // Esc/Back presses that closed a panel: their repeats and matching Up are
     // consumed too, so one held/duplicated dismiss key cannot reach Mozc or the app.
     private val panelDismissedKeys = mutableSetOf<Long>()
+    // OS-injected DPAD presses consumed on Down (packed key -> downTime):
+    // their repeats and matching Up are consumed too, even if the swipe
+    // window has passed by then. See InjectedDpadPolicy.
+    private val consumedInjectedDpad = mutableMapOf<Long, Long>()
     private fun packedKey(deviceId: Int, keyCode: Int) =
         (deviceId.toLong() shl 32) or (keyCode.toLong() and 0xFFFF_FFFFL)
 
@@ -306,6 +310,7 @@ class TitanImeService : InputMethodService() {
             }
         consumedKeys.clear()
         panelDismissedKeys.clear()
+        consumedInjectedDpad.clear()
         heldModifierKeys.clear()
         carried?.let { consumedKeys[it.first] = it.second }
     }
@@ -399,6 +404,7 @@ class TitanImeService : InputMethodService() {
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (consumeInjectedDpadUp(keyCode, event)) return true
         probeKey("UP", keyCode, event)
         traceLifecycle { "keyUp press=${event.downTime} repeat=${event.repeatCount}" }
         if (isTitanFn(event)) titanFnDevices.remove(event.deviceId)
@@ -891,13 +897,57 @@ class TitanImeService : InputMethodService() {
             " sw=$duringSwipe dt=$sinceMotion")
     }
 
+    // Consume the keyboard-surface assistant's injected DPAD keys before
+    // any other key routing: left alone they move the cursor without the
+    // locked modifiers and past text boundaries (focus loss), and the
+    // generic non-modifier path in onKeyDown would also resetSwipe() and
+    // kill the gesture they belong to. This service's own swipe steps are
+    // dispatched via sendKeyEvent straight to the app and never re-enter
+    // here, so consuming here cannot eat them. Conditions live in
+    // InjectedDpadPolicy; swipe off / twelve-key never owns the surface
+    // and passes through unchanged.
+    private fun consumeInjectedDpadDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (!InjectedDpadPolicy.isDpad(keyCode)) return false
+        val packed = packedKey(event.deviceId, keyCode)
+        val repeatOfConsumed = consumedInjectedDpad[packed] == event.downTime
+        val sinceMotion = if (lastSwipeMotionAt == 0L) null
+            else event.eventTime - lastSwipeMotionAt
+        val consume = repeatOfConsumed || InjectedDpadPolicy.consume(
+            keyCode = keyCode,
+            swipeOwnsSurface = swipeOwnsSurface(),
+            fnHeld = event.isFunctionPressed || event.deviceId in titanFnDevices,
+            plainTextState = preedit.isEmpty() && panel.isEmpty() && !voice.active &&
+                !output.preedit.hasHighlightedPosition(),
+            duringSwipe = swipePolicy != null || swipeRejected,
+            sinceMotionMs = sinceMotion)
+        if (!consume) return false
+        consumedInjectedDpad[packed] = event.downTime
+        probeRecord("K consumed DOWN code=$keyCode scan=${event.scanCode}" +
+            " meta=${event.metaState} rep=${event.repeatCount} src=${event.source}" +
+            " dev=${event.deviceId} dt=${sinceMotion ?: -1}")
+        return true
+    }
+
+    // Matching Up of a consumed injected press. Consumed unconditionally
+    // (downTime must match), so a press eaten on Down cannot leave a stray
+    // Up for the app even if the feature was toggled mid-press.
+    private fun consumeInjectedDpadUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (!InjectedDpadPolicy.isDpad(keyCode)) return false
+        val packed = packedKey(event.deviceId, keyCode)
+        if (consumedInjectedDpad[packed] != event.downTime) return false
+        consumedInjectedDpad.remove(packed)
+        probeRecord("K consumed UP code=$keyCode scan=${event.scanCode}" +
+            " meta=${event.metaState} src=${event.source} dev=${event.deviceId}")
+        return true
+    }
+
     // Swipe/Enter decision diagnostics, inside the existing probe setting.
     // Lengths and flags only, never text: one on-device swipe at a text
     // boundary must show whether this service dispatched anything (and
-    // with which modifier snapshot), so movement that still happens with
-    // allowed=0 can be attributed to the OS keyboard-surface assistant
-    // injecting its own DPAD/scroll in parallel, which no IME consumption
-    // can stop.
+    // with which modifier snapshot). Movement that still happens with
+    // allowed=0, with no K consumed line beside it, would mean the OS
+    // assistant is also moving the cursor over a route other than the
+    // injected DPAD keys consumed in consumeInjectedDpadDown.
     private fun probeSwipe(summary: String) {
         probeRecord(summary)
     }
@@ -2116,6 +2166,11 @@ class TitanImeService : InputMethodService() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        // First: OS-injected DPAD from the key-surface assistant. Must run
+        // before probeKey (it records its own K consumed line), before the
+        // resetSwipe below (the injection must not kill its own gesture),
+        // and before panel/candidate/shortcut routing.
+        if (consumeInjectedDpadDown(keyCode, event)) return true
         probeKey("DOWN", keyCode, event)
         if (!KeyEvent.isModifierKey(keyCode) && keyCode != KeyEvent.KEYCODE_SYM &&
             !isTitanFn(event)) resetSwipe()
