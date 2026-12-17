@@ -94,7 +94,8 @@ class TitanImeService : InputMethodService() {
     // hidden / input finished, so it can be read when the IME next opens.
     private val probeHistory = ArrayDeque<String>()
     private var probeSeq = 0
-    private var probeLastSummary = ""
+    private var probeLastKey = ""
+    private var probeLastDisplay = ""
     private var probeRepeat = 1
     // Event time of the latest keyboard-surface motion, for attributing
     // key events that arrive during a swipe or just after it ends.
@@ -105,12 +106,14 @@ class TitanImeService : InputMethodService() {
     // Keyboard-surface swipe state. One gesture at a time: modifiers are
     // snapshotted when the gesture starts and fixed until ACTION_UP (or a
     // no-input timeout, if an Up is ever lost). heldModifierKeys tracks the
-    // physical Shift/SYM keys because MotionEvent meta does not carry them.
+    // physical modifier keys because MotionEvent meta does not carry them.
     private val heldModifierKeys = mutableSetOf<Int>()
     private var swipePolicy: SwipeStepPolicy? = null
     private var swipeRejected = false
     private var swipeShift = false
     private var swipeSym = false
+    private var swipeCtrl = false
+    private var swipeAlt = false
     private var swipeAccepted = false
     private var swipeLastX = 0f
     private var swipeLastY = 0f
@@ -244,7 +247,10 @@ class TitanImeService : InputMethodService() {
     private fun noteModifierDown(event: KeyEvent) {
         if (isTitanFn(event)) titanFnDevices.add(event.deviceId)
         if (event.keyCode == KeyEvent.KEYCODE_SHIFT_LEFT || event.keyCode == KeyEvent.KEYCODE_SHIFT_RIGHT ||
-            event.keyCode == KeyEvent.KEYCODE_SYM) heldModifierKeys.add(event.keyCode)
+            event.keyCode == KeyEvent.KEYCODE_SYM ||
+            event.keyCode == KeyEvent.KEYCODE_CTRL_LEFT || event.keyCode == KeyEvent.KEYCODE_CTRL_RIGHT ||
+            event.keyCode == KeyEvent.KEYCODE_ALT_LEFT || event.keyCode == KeyEvent.KEYCODE_ALT_RIGHT)
+            heldModifierKeys.add(event.keyCode)
         val fnHeld = event.isFunctionPressed || event.deviceId in titanFnDevices
         val modifier = modifierOf(event.keyCode)?.takeIf {
             lockEligible() && PhysicalKeyboardPolicy.isTitanKeyboard(event.device) &&
@@ -815,24 +821,36 @@ class TitanImeService : InputMethodService() {
     private fun clearProbeHistory() {
         probeHistory.clear()
         probeSeq = 0
-        probeLastSummary = ""
+        probeLastKey = ""
+        probeLastDisplay = ""
         probeRepeat = 1
     }
 
     // Append one diagnostic line to the retained history. Consecutive
-    // duplicates (e.g. SW ineligible on every MOVE) collapse into a repeat
-    // count instead of evicting the lines that matter.
-    private fun probeRecord(summary: String) {
+    // lines sharing a collapse key fold into a repeat count instead of
+    // evicting the lines that matter. The key is coarser than the summary
+    // where the summary carries varying values: alternating K consumed
+    // DOWN/UP pairs (dt differing per event) flooded all eight retained
+    // lines on device and pushed the SW decision lines out, so they share
+    // one key per key code. With replaceOnCollapse the retained line shows
+    // the latest summary (SW steps values), otherwise the first.
+    private fun probeRecord(
+        summary: String,
+        collapseKey: String = summary,
+        replaceOnCollapse: Boolean = false,
+    ) {
         if (!preferences.swipeProbe) return
         android.util.Log.i("TitanImeProbe", "swipe $summary")
-        if (summary == probeLastSummary && probeHistory.isNotEmpty()) {
+        if (collapseKey == probeLastKey && probeHistory.isNotEmpty()) {
             probeRepeat++
+            if (replaceOnCollapse) probeLastDisplay = summary
             probeHistory.removeLast()
-            probeHistory.addLast("#$probeSeq $summary x$probeRepeat")
+            probeHistory.addLast("#$probeSeq $probeLastDisplay x$probeRepeat")
         } else {
             probeSeq++
             probeRepeat = 1
-            probeLastSummary = summary
+            probeLastKey = collapseKey
+            probeLastDisplay = summary
             probeHistory.addLast("#$probeSeq $summary")
             while (probeHistory.size > PROBE_HISTORY_LINES) probeHistory.removeFirst()
         }
@@ -876,7 +894,8 @@ class TitanImeService : InputMethodService() {
                 (event.actionMasked == MotionEvent.ACTION_UP ||
                     event.actionMasked == MotionEvent.ACTION_CANCEL)) {
                 probeRecord("G $action src=${event.source} dev=${event.deviceId}" +
-                    " x=${event.x.toInt()} y=${event.y.toInt()} meta=${event.metaState}")
+                    " x=${event.x.toInt()} y=${event.y.toInt()} meta=${event.metaState}",
+                    collapseKey = "G end", replaceOnCollapse = true)
             }
         }
     }
@@ -894,7 +913,8 @@ class TitanImeService : InputMethodService() {
         if (!duringSwipe && sinceMotion !in 0..PROBE_KEY_WINDOW_MS) return
         probeRecord("K $action code=$keyCode scan=${event.scanCode} meta=${event.metaState}" +
             " rep=${event.repeatCount} src=${event.source} dev=${event.deviceId}" +
-            " sw=$duringSwipe dt=$sinceMotion")
+            " sw=$duringSwipe dt=$sinceMotion",
+            collapseKey = "K code=$keyCode")
     }
 
     // Consume the keyboard-surface assistant's injected DPAD keys before
@@ -924,7 +944,8 @@ class TitanImeService : InputMethodService() {
         consumedInjectedDpad[packed] = event.downTime
         probeRecord("K consumed DOWN code=$keyCode scan=${event.scanCode}" +
             " meta=${event.metaState} rep=${event.repeatCount} src=${event.source}" +
-            " dev=${event.deviceId} dt=${sinceMotion ?: -1}")
+            " dev=${event.deviceId} dt=${sinceMotion ?: -1}",
+            collapseKey = "K consumed code=$keyCode")
         return true
     }
 
@@ -937,7 +958,8 @@ class TitanImeService : InputMethodService() {
         if (consumedInjectedDpad[packed] != event.downTime) return false
         consumedInjectedDpad.remove(packed)
         probeRecord("K consumed UP code=$keyCode scan=${event.scanCode}" +
-            " meta=${event.metaState} src=${event.source} dev=${event.deviceId}")
+            " meta=${event.metaState} src=${event.source} dev=${event.deviceId}",
+            collapseKey = "K consumed code=$keyCode")
         return true
     }
 
@@ -948,8 +970,12 @@ class TitanImeService : InputMethodService() {
     // allowed=0, with no K consumed line beside it, would mean the OS
     // assistant is also moving the cursor over a route other than the
     // injected DPAD keys consumed in consumeInjectedDpadDown.
-    private fun probeSwipe(summary: String) {
-        probeRecord(summary)
+    private fun probeSwipe(
+        summary: String,
+        collapseKey: String = summary,
+        replaceOnCollapse: Boolean = false,
+    ) {
+        probeRecord(summary, collapseKey, replaceOnCollapse)
     }
 
     private fun probeEnter(route: String) {
@@ -972,6 +998,10 @@ class TitanImeService : InputMethodService() {
         swipePolicy = null
         swipeRejected = false
         swipeAccepted = false
+        swipeShift = false
+        swipeSym = false
+        swipeCtrl = false
+        swipeAlt = false
         swipeGeneration = -1L
     }
 
@@ -1004,7 +1034,9 @@ class TitanImeService : InputMethodService() {
             probeSwipe("SW ineligible en=${preferences.swipeEnabled} direct=$directField" +
                 " mode=$inputMode started=$currentInputStarted preedit=${preedit.length}" +
                 " panel=$panel voice=${voice.active}" +
-                " hl=${output.preedit.hasHighlightedPosition()}")
+                " hl=${output.preedit.hasHighlightedPosition()}" +
+                " lockCtrl=${modifierLock.isLocked(ModifierLockPolicy.Modifier.CTRL)}",
+                collapseKey = "SW ineligible", replaceOnCollapse = true)
             resetSwipe()
             return swipeOwnsSurface()
         }
@@ -1023,12 +1055,29 @@ class TitanImeService : InputMethodService() {
             swipeSym = KeyEvent.KEYCODE_SYM in heldModifierKeys ||
                 event.metaState and KeyEvent.META_SYM_ON != 0 ||
                 modifierLock.isLocked(ModifierLockPolicy.Modifier.SYM)
-            probeSwipe("SW start shift=$swipeShift sym=$swipeSym" +
+            // Ctrl+direction is word movement in the Fn editing bindings,
+            // so Ctrl+swipe takes the same word/paragraph semantics as
+            // SYM+swipe instead of silently ignoring the lock. Alt has no
+            // swipe semantics yet and is only recorded.
+            swipeCtrl = KeyEvent.KEYCODE_CTRL_LEFT in heldModifierKeys ||
+                KeyEvent.KEYCODE_CTRL_RIGHT in heldModifierKeys ||
+                event.metaState and (KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON or
+                    KeyEvent.META_CTRL_RIGHT_ON) != 0 ||
+                modifierLock.isLocked(ModifierLockPolicy.Modifier.CTRL)
+            swipeAlt = KeyEvent.KEYCODE_ALT_LEFT in heldModifierKeys ||
+                KeyEvent.KEYCODE_ALT_RIGHT in heldModifierKeys ||
+                event.metaState and (KeyEvent.META_ALT_ON or KeyEvent.META_ALT_LEFT_ON or
+                    KeyEvent.META_ALT_RIGHT_ON) != 0 ||
+                modifierLock.isLocked(ModifierLockPolicy.Modifier.ALT)
+            probeSwipe("SW start shift=$swipeShift sym=$swipeSym ctrl=$swipeCtrl" +
+                " alt=$swipeAlt" +
                 " lockShift=${modifierLock.isLocked(ModifierLockPolicy.Modifier.SHIFT)}" +
                 " lockSym=${modifierLock.isLocked(ModifierLockPolicy.Modifier.SYM)}" +
+                " lockCtrl=${modifierLock.isLocked(ModifierLockPolicy.Modifier.CTRL)}" +
+                " lockAlt=${modifierLock.isLocked(ModifierLockPolicy.Modifier.ALT)}" +
                 " held=$heldModifierKeys meta=${event.metaState}" +
                 " dt=${if (swipeLastEventTime == 0L) -1 else event.eventTime - swipeLastEventTime}")
-            if (swipeShift && swipeSym) {
+            if (swipeShift && (swipeSym || swipeCtrl)) {
                 // Word/paragraph selection semantics are undefined in v1.
                 // Consume without acting: leaving it to the OS moved the
                 // cursor without the locked modifiers and past boundaries.
@@ -1039,9 +1088,9 @@ class TitanImeService : InputMethodService() {
             val step = SwipeStepPolicy.stepForSensitivity(
                 preferences.swipeSensitivityPercent)
             val gain = preferences.swipeAccelerationGain
-            // SYM keeps its restraint: double step, lower caps, and only
-            // half the velocity amplification.
-            swipePolicy = if (swipeSym)
+            // Word/paragraph swipe (SYM or Ctrl) keeps its restraint:
+            // double step, lower caps, and only half the velocity gain.
+            swipePolicy = if (swipeSym || swipeCtrl)
                 SwipeStepPolicy(start = step * 1.6f, step = step * 2f,
                     capPerSample = 2, capPerGesture = 12,
                     maxVelocityGain = 1f + (gain - 1f) / 2f)
@@ -1081,65 +1130,196 @@ class TitanImeService : InputMethodService() {
 
     private fun executeSwipeSteps(steps: SwipeStepPolicy.Steps) {
         val ic = currentInputConnection ?: return
-        if (swipeSym) {
+        if (swipeSym || swipeCtrl) {
             moveByWordOrParagraph(ic, steps)
             return
         }
-        // Never dispatch DPAD past the text boundary: at the first/last
-        // character or line the app may read it as focus navigation and
-        // drop focus from the editor (cursor vanishes). The batch is
-        // clamped by the remaining distance read once, because dispatch
-        // is asynchronous and the selection does not update between
-        // presses in the same batch. If the boundary cannot be read at
-        // all, dispatch nothing rather than risk the focus.
+        // Never dispatch past the text boundary when the boundary can be
+        // read: at the first/last character or line the app may read a
+        // DPAD press as focus navigation and drop focus from the editor
+        // (cursor vanishes). The batch is clamped by the remaining
+        // distance read once, because dispatch is asynchronous and the
+        // selection does not update between presses in the same batch.
+        //
+        // When the editor cannot be read at all, dispatch anyway: the
+        // previous no-dispatch choice made swipe silently dead in such
+        // editors once the OS injection was consumed (2026-12-18, cursor
+        // did not move at all), and an unreadable editor is
+        // indistinguishable from one that reports empty text around a
+        // non-empty document. The boundary risk returns only there.
         val boundary = swipeBoundaryTexts(ic)
         if (boundary == null) {
-            probeSwipe("SW steps axis=${steps.axis} req=${steps.count}" +
-                " shift=$swipeShift sym=$swipeSym src=none allowed=0")
+            val sent = dispatchSwipeDpad(ic, steps.axis, steps.count)
+            probeSwipeSteps(steps, "none", -1, -1, -1, steps.count, "dpad-fallback", sent)
             return
         }
         val count = SwipeBoundaryPolicy.allowedSteps(
             steps.axis, steps.count, swipeShift,
             boundary.before, boundary.selected, boundary.after)
+        if (count == 0) {
+            probeSwipeSteps(steps, boundary.source, boundary.before.length,
+                boundary.selected.length, boundary.after.length, 0, "none", true)
+            return
+        }
+        // With a verified snapshot, move by setSelection: it does not
+        // depend on the editor honouring synthetic DPAD events, which was
+        // never actually proven on device (all observed movement before
+        // the injection block was the OS assistant's own DPAD). Shift
+        // horizontal keeps its existing grapheme-anchor route.
+        val text = boundary.text
+        if (text != null) {
+            val ok = if (swipeShift && steps.axis == SwipeStepPolicy.Axis.X)
+                extendSelectionHorizontally(ic, count)
+            else {
+                val (selStart, selEnd) = swipeSelectionTarget(boundary, steps.axis, count)
+                ic.setSelection(boundary.startOffset + selStart,
+                    boundary.startOffset + selEnd)
+            }
+            if (ok) {
+                probeSwipeSteps(steps, boundary.source, boundary.before.length,
+                    boundary.selected.length, boundary.after.length, count,
+                    "setSelection", true)
+                return
+            }
+        }
+        val sent = dispatchSwipeDpad(ic, steps.axis, count)
+        probeSwipeSteps(steps, boundary.source, boundary.before.length,
+            boundary.selected.length, boundary.after.length, count, "dpad", sent)
+    }
+
+    private fun probeSwipeSteps(
+        steps: SwipeStepPolicy.Steps, source: String,
+        before: Int, selected: Int, after: Int,
+        allowed: Int, route: String, ok: Boolean,
+    ) {
         probeSwipe("SW steps axis=${steps.axis} req=${steps.count}" +
-            " shift=$swipeShift sym=$swipeSym src=${boundary.source}" +
-            " before=${boundary.before.length} sel=${boundary.selected.length}" +
-            " after=${boundary.after.length} allowed=$count")
-        if (count == 0) return
-        val keyCode = when (steps.axis) {
+            " shift=$swipeShift sym=$swipeSym ctrl=$swipeCtrl src=$source" +
+            " before=$before sel=$selected after=$after allowed=$allowed" +
+            " route=$route ok=$ok",
+            collapseKey = "SW steps axis=${steps.axis} shift=$swipeShift" +
+                " sym=$swipeSym ctrl=$swipeCtrl src=$source route=$route",
+            replaceOnCollapse = true)
+    }
+
+    /**
+     * Synthetic DPAD pairs, constructed exactly like EditingBindings.send
+     * (the Fn+direction route): no FLAG_SOFT_KEYBOARD, default device and
+     * source. The earlier swipe dispatch added the soft-keyboard flag and
+     * an explicit source, a combination no other route here uses and one
+     * an editor may legitimately ignore. Pairs go straight to the app and
+     * are never entered in injectedKeys, which tracks physical presses.
+     */
+    private fun dispatchSwipeDpad(
+        ic: InputConnection, axis: SwipeStepPolicy.Axis, count: Int,
+    ): Boolean {
+        val keyCode = when (axis) {
             SwipeStepPolicy.Axis.X ->
                 if (count > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
             SwipeStepPolicy.Axis.Y ->
                 if (count > 0) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP
         }
-        if (swipeShift && steps.axis == SwipeStepPolicy.Axis.X &&
-            extendSelectionHorizontally(ic, count)) return
         val meta = if (swipeShift) KeyEvent.META_SHIFT_ON else 0
         val now = android.os.SystemClock.uptimeMillis()
-        // Synthetic DPAD pairs go straight to the app and are never entered
-        // in injectedKeys, which tracks physical presses only.
+        var sent = true
         repeat(kotlin.math.abs(count)) {
-            ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0,
-                meta, -1, 0, KeyEvent.FLAG_SOFT_KEYBOARD, android.view.InputDevice.SOURCE_KEYBOARD))
-            ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0,
-                meta, -1, 0, KeyEvent.FLAG_SOFT_KEYBOARD, android.view.InputDevice.SOURCE_KEYBOARD))
+            val down = ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN,
+                keyCode, 0, meta))
+            val up = ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP,
+                keyCode, 0, meta))
+            sent = sent && down && up
         }
+        return sent
+    }
+
+    /**
+     * Selection (start, end) after [count] clamped plain/Shift steps over
+     * a verified snapshot. Plain horizontal first collapses a selection
+     * to the edge in the movement direction (one step, matching
+     * SwipeBoundaryPolicy's accounting), then walks graphemes. Vertical
+     * steps are logical lines keeping the character column, clamped to
+     * the target line; wrapped visual lines are the editor's business and
+     * DPAD remains the fallback when no snapshot exists.
+     */
+    private fun swipeSelectionTarget(
+        boundary: BoundaryTexts, axis: SwipeStepPolicy.Axis, count: Int,
+    ): Pair<Int, Int> {
+        val text = boundary.text ?: return boundary.selStart to boundary.selEnd
+        if (swipeShift) {
+            val head = when (axis) {
+                SwipeStepPolicy.Axis.X -> graphemeMove(text, boundary.selEnd, count)
+                SwipeStepPolicy.Axis.Y -> lineMove(text, boundary.selEnd, count)
+            }
+            return minOf(boundary.selStart, head) to maxOf(boundary.selStart, head)
+        }
+        val pos = when (axis) {
+            SwipeStepPolicy.Axis.X -> {
+                val base = if (count > 0) boundary.selEnd else boundary.selStart
+                val walk = kotlin.math.abs(count) -
+                    if (boundary.selected.isNotEmpty()) 1 else 0
+                graphemeMove(text, base, if (count > 0) walk else -walk)
+            }
+            SwipeStepPolicy.Axis.Y ->
+                lineMove(text, if (count > 0) boundary.selEnd else boundary.selStart, count)
+        }
+        return pos to pos
+    }
+
+    private fun graphemeMove(text: String, pos: Int, count: Int): Int {
+        val boundaries = android.icu.text.BreakIterator.getCharacterInstance()
+        boundaries.setText(text)
+        var head = pos.coerceIn(0, text.length)
+        repeat(kotlin.math.abs(count)) {
+            val next = if (count > 0) boundaries.following(head)
+                else boundaries.preceding(head)
+            if (next == android.icu.text.BreakIterator.DONE) return@repeat
+            head = next
+        }
+        return head
+    }
+
+    private fun lineMove(text: String, pos: Int, count: Int): Int {
+        var head = pos.coerceIn(0, text.length)
+        val column = head - (text.lastIndexOf('\n', head - 1) + 1)
+        repeat(kotlin.math.abs(count)) {
+            head = if (count > 0) {
+                val lineEnd = text.indexOf('\n', head)
+                if (lineEnd < 0) return@repeat
+                val nextStart = lineEnd + 1
+                val nextEnd = text.indexOf('\n', nextStart)
+                    .let { if (it < 0) text.length else it }
+                minOf(nextStart + column, nextEnd)
+            } else {
+                val lineStart = text.lastIndexOf('\n', head - 1) + 1
+                if (lineStart == 0) return@repeat
+                val prevEnd = lineStart - 1
+                val prevStart = if (prevEnd == 0) 0
+                    else text.lastIndexOf('\n', prevEnd - 1) + 1
+                minOf(prevStart + column, prevEnd)
+            }
+        }
+        return head
     }
 
     /**
      * Text around the selection for boundary clamping, as
      * (before selection start, selected, after selection end). Prefers a
      * verified full extracted-text snapshot, the same standard as the SYM
-     * route. When that cannot be trusted (partial extraction, offset,
-     * oversized text), falls back to a bounded before/after-cursor probe:
-     * truncation only under-counts the remaining distance, so clamping
-     * stays conservative and long documents keep working. Returns null
-     * when neither route can read the editor; the caller then dispatches
-     * nothing.
+     * route, which also enables setSelection movement. When that cannot
+     * be trusted (partial extraction, offset, oversized text), falls back
+     * to a bounded before/after-cursor probe: truncation only
+     * under-counts the remaining distance, so clamping stays conservative
+     * and long documents keep working. Returns null when neither route
+     * can read the editor, including a probe that reports empty text on
+     * every side: that is what an editor without extracted-text support
+     * returns around a non-empty document, and treating it as a real
+     * boundary clamped every swipe to zero steps.
      */
     private data class BoundaryTexts(
         val before: String, val selected: String, val after: String,
         val source: String,
+        val text: String? = null,
+        val selStart: Int = -1, val selEnd: Int = -1,
+        val startOffset: Int = 0,
     )
 
     private fun swipeBoundaryTexts(ic: InputConnection): BoundaryTexts? {
@@ -1153,13 +1333,14 @@ class TitanImeService : InputMethodService() {
             val lo = minOf(snapshot.selectionStart, snapshot.selectionEnd)
             val hi = maxOf(snapshot.selectionStart, snapshot.selectionEnd)
             return BoundaryTexts(text.substring(0, lo), text.substring(lo, hi),
-                text.substring(hi), "snapshot")
+                text.substring(hi), "snapshot", text, lo, hi, snapshot.startOffset)
         }
         val before = ic.getTextBeforeCursor(SWIPE_BOUNDARY_PROBE, 0)?.toString()
             ?: return null
         val after = ic.getTextAfterCursor(SWIPE_BOUNDARY_PROBE, 0)?.toString()
             ?: return null
         val selected = ic.getSelectedText(0)?.toString() ?: ""
+        if (before.isEmpty() && after.isEmpty() && selected.isEmpty()) return null
         return BoundaryTexts(before, selected, after, "probe")
     }
 
@@ -1190,22 +1371,35 @@ class TitanImeService : InputMethodService() {
     }
 
     /**
-     * SYM swipe: word movement horizontally, paragraph movement vertically,
-     * via one verified extracted-text snapshot per batch. Any snapshot that
-     * cannot be trusted (partial, offset, oversized, inconsistent selection)
-     * means no movement at all; there is no DPAD fallback for the same batch.
+     * Word/paragraph swipe (SYM or Ctrl): word movement horizontally,
+     * paragraph movement vertically, via one verified extracted-text
+     * snapshot per batch. Any snapshot that cannot be trusted (partial,
+     * offset, oversized, inconsistent selection) means no movement at
+     * all; there is no DPAD fallback for the same batch. The probe line
+     * records whether the snapshot was usable (ok=), so a dead word swipe
+     * in an editor without extracted text is visible as such.
      */
     private fun moveByWordOrParagraph(ic: InputConnection, steps: SwipeStepPolicy.Steps) {
+        val ok = moveByWordOrParagraphInner(ic, steps)
         probeSwipe("SW steps axis=${steps.axis} req=${steps.count}" +
-            " shift=$swipeShift sym=$swipeSym src=sym")
+            " shift=$swipeShift sym=$swipeSym ctrl=$swipeCtrl src=word" +
+            " route=setSelection ok=$ok",
+            collapseKey = "SW steps axis=${steps.axis} shift=$swipeShift" +
+                " sym=$swipeSym ctrl=$swipeCtrl src=word route=setSelection",
+            replaceOnCollapse = true)
+    }
+
+    private fun moveByWordOrParagraphInner(
+        ic: InputConnection, steps: SwipeStepPolicy.Steps,
+    ): Boolean {
         val snapshot = ic.getExtractedText(
-            android.view.inputmethod.ExtractedTextRequest(), 0) ?: return
-        val text = snapshot.text?.toString() ?: return
+            android.view.inputmethod.ExtractedTextRequest(), 0) ?: return false
+        val text = snapshot.text?.toString() ?: return false
         if (snapshot.startOffset != 0 || snapshot.partialStartOffset >= 0 ||
-            text.length > SWIPE_MAX_EXTRACTED) return
+            text.length > SWIPE_MAX_EXTRACTED) return false
         val selStart = snapshot.selectionStart
         val selEnd = snapshot.selectionEnd
-        if (selStart !in 0..text.length || selEnd !in 0..text.length) return
+        if (selStart !in 0..text.length || selEnd !in 0..text.length) return false
         var pos = if (steps.count > 0) maxOf(selStart, selEnd) else minOf(selStart, selEnd)
         repeat(kotlin.math.abs(steps.count)) {
             pos = when (steps.axis) {
@@ -1216,7 +1410,8 @@ class TitanImeService : InputMethodService() {
                     else previousParagraphStart(text, pos)
             }
         }
-        if (pos != selStart || pos != selEnd) ic.setSelection(pos, pos)
+        if (pos == selStart && pos == selEnd) return true
+        return ic.setSelection(pos, pos)
     }
 
     private fun wordBoundaries(text: String): List<Int> {
