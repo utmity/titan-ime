@@ -921,7 +921,9 @@ class TitanImeService : InputMethodService() {
     }
 
     private fun probeKey(action: String, keyCode: Int, event: KeyEvent) {
-        if (!preferences.swipeProbe || event.repeatCount > 0) return
+        // Never record in direct fields (password etc.), even with the
+        // probe on: key codes there are credential material (audit C2).
+        if (!preferences.swipeProbe || event.repeatCount > 0 || directField) return
         // Only keys during a swipe or within PROBE_KEY_WINDOW_MS after the
         // latest keyboard-surface motion: those are the candidates for OS
         // injection arriving over the key route. Ordinary typing must not
@@ -931,10 +933,16 @@ class TitanImeService : InputMethodService() {
         val sinceMotion = if (lastSwipeMotionAt == 0L) -1L
             else event.eventTime - lastSwipeMotionAt
         if (!duringSwipe && sinceMotion !in 0..PROBE_KEY_WINDOW_MS) return
-        probeRecord("K $action code=$keyCode scan=${event.scanCode} meta=${event.metaState}" +
+        // Only DPAD codes are diagnostic here; every other key is masked
+        // so the retained history and Logcat cannot be read back as typed
+        // content (audit C2).
+        val dpad = InjectedDpadPolicy.isDpad(keyCode)
+        val codeLabel = if (dpad) keyCode.toString() else "other"
+        val scanLabel = if (dpad) event.scanCode.toString() else "other"
+        probeRecord("K $action code=$codeLabel scan=$scanLabel meta=${event.metaState}" +
             " rep=${event.repeatCount} src=${event.source} dev=${event.deviceId}" +
             " sw=$duringSwipe dt=$sinceMotion",
-            collapseKey = "K code=$keyCode")
+            collapseKey = "K code=$codeLabel")
     }
 
     // Consume the keyboard-surface assistant's injected DPAD keys before
@@ -956,6 +964,9 @@ class TitanImeService : InputMethodService() {
             keyCode = keyCode,
             swipeOwnsSurface = swipeOwnsSurface(),
             fnHeld = event.isFunctionPressed || event.deviceId in titanFnDevices,
+            directField = directField,
+            looksInjected = InjectedDpadPolicy.looksInjected(
+                keyCode, event.scanCode, event.source),
             plainTextState = preedit.isEmpty() && panel.isEmpty() && !voice.active &&
                 !output.preedit.hasHighlightedPosition(),
             duringSwipe = swipePolicy != null || swipeRejected,
@@ -1077,11 +1088,18 @@ class TitanImeService : InputMethodService() {
             !output.preedit.hasHighlightedPosition()
 
     // While swipe is enabled in a QWERTY field this service owns the key
-    // surface: consume its motion even when the current state (composing,
-    // panel, voice, direct field) cannot act on it, so the gesture cannot
-    // fall through to OS scrolling/focus navigation past a text boundary.
-    // With the feature off, or outside QWERTY, routing is unchanged.
+    // surface for DPAD consumption, except in direct fields (password
+    // etc.) where swipe never acts and DPAD keeps its normal app/OS
+    // routing (audit C1). With the feature off, or outside QWERTY,
+    // routing is unchanged.
     private fun swipeOwnsSurface(): Boolean =
+        preferences.swipeEnabled && !directField && inputMode == InputMode.QWERTY &&
+            currentInputStarted
+
+    // Motion is still swallowed in direct fields (and other ineligible
+    // states) so the gesture cannot fall through to OS scrolling/focus
+    // navigation past a text boundary; only DPAD routing differs there.
+    private fun swipeMotionOwned(): Boolean =
         preferences.swipeEnabled && inputMode == InputMode.QWERTY && currentInputStarted
 
     private fun handleSwipeMotion(event: MotionEvent): Boolean {
@@ -1099,7 +1117,7 @@ class TitanImeService : InputMethodService() {
             resetSwipe()
             // The decision lines stay in the retained probe history; the
             // gesture-end G line recorded by probeMotion brackets them.
-            return wasActive && swipeEligible() || swipeOwnsSurface()
+            return wasActive && swipeEligible() || swipeMotionOwned()
         }
         if (action != MotionEvent.ACTION_MOVE && action != MotionEvent.ACTION_DOWN) {
             probeSwipe("SW drop action=${MotionEvent.actionToString(action)}" +
@@ -1115,7 +1133,7 @@ class TitanImeService : InputMethodService() {
                 " lockCtrl=${modifierLock.isLocked(ModifierLockPolicy.Modifier.CTRL)}",
                 collapseKey = "SW ineligible", replaceOnCollapse = true)
             resetSwipe()
-            return swipeOwnsSurface()
+            return swipeMotionOwned()
         }
         val timedOut = swipeLastEventTime != 0L &&
             event.eventTime - swipeLastEventTime > SWIPE_TIMEOUT_MS
