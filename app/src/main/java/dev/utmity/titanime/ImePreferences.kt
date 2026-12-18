@@ -81,7 +81,7 @@ internal class ImePreferences(context: Context) {
         cachedEnterCommitsReading = store.getBoolean("enter_commits_reading", true)
         cachedCorrection = store.getBoolean("correction", true)
         cachedLearning = store.getBoolean("learning", true)
-        cachedSwipeProbe = store.getBoolean("swipe_probe", true)
+        cachedSwipeProbe = store.getBoolean("swipe_probe", false)
         cachedSwipeEnabled = store.getBoolean("swipe_enabled", true)
         cachedSwipeSensitivity = store.getString("swipe_sensitivity", "standard") ?: "standard"
         cachedSwipeAcceleration = store.getString("swipe_acceleration", "standard") ?: "standard"
@@ -121,7 +121,7 @@ internal class ImePreferences(context: Context) {
             "enter_commits_reading" -> cachedEnterCommitsReading = store.getBoolean(key, true)
             "correction" -> cachedCorrection = store.getBoolean(key, true)
             "learning" -> cachedLearning = store.getBoolean(key, true)
-            "swipe_probe" -> cachedSwipeProbe = store.getBoolean(key, true)
+            "swipe_probe" -> cachedSwipeProbe = store.getBoolean(key, false)
             "swipe_enabled" -> cachedSwipeEnabled = store.getBoolean(key, true)
             "swipe_sensitivity" -> cachedSwipeSensitivity = store.getString(key, "standard") ?: "standard"
             "swipe_acceleration" -> cachedSwipeAcceleration = store.getString(key, "standard") ?: "standard"

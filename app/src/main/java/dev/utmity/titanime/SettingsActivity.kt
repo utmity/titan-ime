@@ -160,7 +160,7 @@ class SettingsActivity : Activity() {
                     "strong" to "強：速いフリックで大きく移動"
                 ), preferences.swipeAcceleration) { preferences.swipeAcceleration = it }
                 text("キーボード面スワイプのプローブ（実機確認用）：キー表面をなぞったときIMEに届くイベントを候補バーの下に1行表示します。観測のみで入力動作は変えません。確認が終わったら無効にしてください。")
-                choices("swipe_probe", "スワイプ・プローブ表示", listOf("on" to "有効（標準）", "off" to "無効"), if (preferences.swipeProbe) "on" else "off") { preferences.swipeProbe = it == "on" }
+                choices("swipe_probe", "スワイプ・プローブ表示", listOf("on" to "有効", "off" to "無効（標準）"), if (preferences.swipeProbe) "on" else "off") { preferences.swipeProbe = it == "on" }
             }
             SettingsPage.TWELVE_KEY -> {
                 text(twelveKeyGuide())
