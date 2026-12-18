@@ -351,7 +351,10 @@ class EditorCompatibilityTest {
         expect("にほんご")
         instrumentation.runOnMainSync { assertEquals(0, BaseInputConnection.getComposingSpanStart(activity.editor.text)) }
         key(KeyEvent.KEYCODE_SPACE)
-        tapIme("候補一覧を開く")
+        // Conversion start expands the same list automatically.
+        tapIme("候補一覧を閉じる")
+        expect("にほんご")
+        // Selection movement in the collapsed list scrolls rather than expands.
         key(KeyEvent.KEYCODE_J, KeyEvent.META_FUNCTION_ON)
         key(KeyEvent.KEYCODE_ENTER)
         var committed = ""

@@ -134,6 +134,33 @@ class SettingsActivity : Activity() {
                 choices("editing_layout", "通常編集の方向キー配置", listOf("hjkl" to "H/L/K/J：左/右/上/下", "wasd" to "A/D/W/S：左/右/上/下"), preferences.editingLayout) { preferences.editingLayout = it }
                 text("Shift併用：範囲選択、Ctrl併用：左右の単語移動。変換中は文節操作を優先。上下・単語移動時は未確定を確定します。直接入力欄は対象外です。")
                 choices("word_delete", "単語削除", listOf("off" to "無効（標準）", "on" to "Fn+BackspaceをCtrl+Backspaceとして送る"), if (preferences.wordDelete) "on" else "off") { preferences.wordDelete = it == "on" }
+                text("修飾キーのトグルロック：修飾キーを単独で押して離すと状態を固定し、もう一度単独で押すと解除します。同時押しは従来通りです。ロック中は候補バーのモード表示の隣に表示されます。")
+                for (modifier in ModifierLockPolicy.Modifier.entries) {
+                    choices(modifier.settingKey, "${modifier.label}のトグルロック", listOf("on" to "有効（標準）", "off" to "無効"), if (preferences.modifierLockEnabled(modifier)) "on" else "off") { preferences.setModifierLockEnabled(modifier, it == "on") }
+                }
+                text("キーボード面スワイプ（実験的）：平文入力中にキー表面をなぞるとカーソルが移動します。Shift併用（同時押し・ロックとも）で範囲選択、SYM併用で左右は単語単位・上下は段落単位の移動です。変換中・候補表示中・12キー・パスワード欄では働きません。")
+                choices("swipe_enabled", "キーボード面スワイプ", listOf("on" to "有効（標準）", "off" to "無効"), if (preferences.swipeEnabled) "on" else "off") { preferences.swipeEnabled = it == "on" }
+                text("スワイプ感度は、カーソル1文字分に必要ななぞり距離の調整です。100%が標準（半キー分）で、上げるほど短い距離で移動し、下げるほど長い距離が必要になります。")
+                choices("swipe_sensitivity", "スワイプ感度",
+                    (SwipeStepPolicy.SENSITIVITY_MIN_PERCENT..SwipeStepPolicy.SENSITIVITY_MAX_PERCENT
+                        step SwipeStepPolicy.SENSITIVITY_STEP_PERCENT).map { percent ->
+                        percent.toString() to when {
+                            percent == 100 -> "100%（標準）"
+                            percent > 100 -> "$percent%（短い距離で移動）"
+                            else -> "$percent%（長い距離で移動）"
+                        }
+                    },
+                    preferences.swipeSensitivityPercent.toString()
+                ) { preferences.setSwipeSensitivityPercent(it.toInt()) }
+                text("スワイプ加速度は、速くなぞったときに移動量を増やす調整です。ゆっくりなぞる精密な移動は感度通りのままで、速いフリックほど同じ距離で遠くまで移動します。")
+                choices("swipe_acceleration", "スワイプ加速度", listOf(
+                    "none" to "なし：速度によらず一定",
+                    "weak" to "弱",
+                    "standard" to "標準",
+                    "strong" to "強：速いフリックで大きく移動"
+                ), preferences.swipeAcceleration) { preferences.swipeAcceleration = it }
+                text("キーボード面スワイプのプローブ（実機確認用）：キー表面をなぞったときIMEに届くイベントを候補バーの下に1行表示します。観測のみで入力動作は変えません。確認が終わったら無効にしてください。")
+                choices("swipe_probe", "スワイプ・プローブ表示", listOf("on" to "有効", "off" to "無効（標準）"), if (preferences.swipeProbe) "on" else "off") { preferences.swipeProbe = it == "on" }
             }
             SettingsPage.TWELVE_KEY -> {
                 text(twelveKeyGuide())
@@ -150,6 +177,8 @@ class SettingsActivity : Activity() {
                 choices("toolbar_mode", "候補バーの表示", listOf("always" to "通常時も表示", "compose" to "入力・変換中のみ表示", "conversion" to "変換中のみ表示"), preferences.toolbarMode) { preferences.toolbarMode = it }
                 text("バーを隠している間も物理キーで入力できます。変換中やメニュー表示中は必要に応じてバーが現れます。")
                 choices("prediction", "入力中の予測候補", listOf("on" to "予測変換オン", "off" to "予測変換オフ"), if (preferences.prediction) "on" else "off") { preferences.prediction = it == "on" }
+                text("予測候補が出ているだけの状態でEnterを押したときの確定内容です。変換（Space）や候補の明示的な選択をした後のEnterは、選択中の候補を確定します。")
+                choices("enter_commits_reading", "予測中のEnter確定", listOf("reading" to "ひらがなのまま確定（標準）", "candidate" to "候補の先頭を確定"), if (preferences.enterCommitsReading) "reading" else "candidate") { preferences.enterCommitsReading = it == "reading" }
                 choices("correction", "Mozc標準の訂正候補（自動置換なし）", listOf("on" to "訂正候補オン", "off" to "訂正候補オフ"), if (preferences.correction) "on" else "off") { preferences.correction = it == "on" }
                 text("訂正オンでは濁点・半濁点・小書きかなの違いも候補検索に含めます。元の読みは「そのまま」で確定できます。一般的な脱字や隣接キーの打ち間違いには未対応です。")
                 choices("learning", "端末内の変換学習", listOf("on" to "変換学習オン", "off" to "変換学習オフ"), if (preferences.learning) "on" else "off") { preferences.learning = it == "on" }
@@ -231,6 +260,7 @@ class SettingsActivity : Activity() {
         - , .：ー 、 。を入力。元のローマ字候補をタップすると英字で確定します。
         文節移動：${if (preferences.segments == "jk") "Fn+J/K" else "Fn+H/L"}。文節長変更：Fn+U/O。
         通常編集はQWERTY入力設定のFn＋方向キー配置。Shiftで選択、Ctrlで単語移動。
+        Shift・Alt・SYM・Ctrlは単独で押して離すとトグルロック（QWERTY入力設定で個別に無効化できます）。もう一度単独で押すと解除、入力欄の切替でも解除されます。
         Pは通常の文字入力です。
 
         【共通ツール】

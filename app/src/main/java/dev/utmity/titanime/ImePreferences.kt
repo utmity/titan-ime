@@ -28,8 +28,13 @@ internal class ImePreferences(context: Context) {
     private var cachedWordDelete = false
     private var cachedAltText = true
     private var cachedPrediction = true
+    private var cachedEnterCommitsReading = true
     private var cachedCorrection = true
     private var cachedLearning = true
+    private var cachedSwipeProbe = true
+    private var cachedSwipeEnabled = true
+    private var cachedSwipeSensitivity = "standard"
+    private var cachedSwipeAcceleration = "standard"
     private var cachedToggle = "fn"
     private var cachedSegments = "hl"
     private var cachedInputMode = InputMode.QWERTY
@@ -41,6 +46,7 @@ internal class ImePreferences(context: Context) {
     private var cachedShortcutHistory: String? = null
     private var cachedShortcutTransform: String? = null
     private var cachedSegmentBindings: SegmentBindings? = null
+    private val cachedModifierLocks = mutableSetOf<ModifierLockPolicy.Modifier>()
 
     // Held in a field on purpose: SharedPreferences keeps only a weak
     // reference to listeners, so registration alone would not keep it alive.
@@ -72,8 +78,13 @@ internal class ImePreferences(context: Context) {
         cachedWordDelete = store.getBoolean("word_delete", false)
         cachedAltText = store.getBoolean("alt_text", true)
         cachedPrediction = store.getBoolean("prediction", true)
+        cachedEnterCommitsReading = store.getBoolean("enter_commits_reading", true)
         cachedCorrection = store.getBoolean("correction", true)
         cachedLearning = store.getBoolean("learning", true)
+        cachedSwipeProbe = store.getBoolean("swipe_probe", false)
+        cachedSwipeEnabled = store.getBoolean("swipe_enabled", true)
+        cachedSwipeSensitivity = store.getString("swipe_sensitivity", "standard") ?: "standard"
+        cachedSwipeAcceleration = store.getString("swipe_acceleration", "standard") ?: "standard"
         cachedToggle = store.getString("toggle", "fn") ?: "fn"
         cachedSegments = store.getString("segments", "hl") ?: "hl"
         cachedInputMode = InputMode.restore(store.getString("input_mode", null))
@@ -85,6 +96,8 @@ internal class ImePreferences(context: Context) {
         cachedShortcutHistory = store.getString("shortcut_history", null)
         cachedShortcutTransform = store.getString("shortcut_transform", null)
         cachedSegmentBindings = null
+        cachedModifierLocks.clear()
+        for (modifier in ModifierLockPolicy.Modifier.entries) reloadModifierLock(modifier)
         loaded = true
     }
 
@@ -105,8 +118,13 @@ internal class ImePreferences(context: Context) {
             "word_delete" -> cachedWordDelete = store.getBoolean(key, false)
             "alt_text" -> cachedAltText = store.getBoolean(key, true)
             "prediction" -> cachedPrediction = store.getBoolean(key, true)
+            "enter_commits_reading" -> cachedEnterCommitsReading = store.getBoolean(key, true)
             "correction" -> cachedCorrection = store.getBoolean(key, true)
             "learning" -> cachedLearning = store.getBoolean(key, true)
+            "swipe_probe" -> cachedSwipeProbe = store.getBoolean(key, false)
+            "swipe_enabled" -> cachedSwipeEnabled = store.getBoolean(key, true)
+            "swipe_sensitivity" -> cachedSwipeSensitivity = store.getString(key, "standard") ?: "standard"
+            "swipe_acceleration" -> cachedSwipeAcceleration = store.getString(key, "standard") ?: "standard"
             "toggle" -> cachedToggle = store.getString(key, "fn") ?: "fn"
             "segments" -> {
                 cachedSegments = store.getString(key, "hl") ?: "hl"
@@ -124,7 +142,25 @@ internal class ImePreferences(context: Context) {
             "shortcut_language" -> cachedShortcutLanguage = store.getString(key, null)
             "shortcut_history" -> cachedShortcutHistory = store.getString(key, null)
             "shortcut_transform" -> cachedShortcutTransform = store.getString(key, null)
+            else -> ModifierLockPolicy.Modifier.entries
+                .firstOrNull { it.settingKey == key }?.let { reloadModifierLock(it) }
         }
+    }
+
+    private fun reloadModifierLock(modifier: ModifierLockPolicy.Modifier) {
+        if (store.getBoolean(modifier.settingKey, true)) cachedModifierLocks.add(modifier)
+        else cachedModifierLocks.remove(modifier)
+    }
+
+    fun modifierLockEnabled(modifier: ModifierLockPolicy.Modifier): Boolean {
+        ensureLoaded()
+        return modifier in cachedModifierLocks
+    }
+
+    fun setModifierLockEnabled(modifier: ModifierLockPolicy.Modifier, enabled: Boolean) {
+        ensureLoaded()
+        if (enabled) cachedModifierLocks.add(modifier) else cachedModifierLocks.remove(modifier)
+        store.edit().putBoolean(modifier.settingKey, enabled).apply()
     }
 
     var voiceLanguage: String
@@ -154,12 +190,44 @@ internal class ImePreferences(context: Context) {
     var prediction: Boolean
         get() { ensureLoaded(); return cachedPrediction }
         set(value) { cachedPrediction = value; store.edit().putBoolean("prediction", value).apply() }
+    // Enter while only prediction candidates are showing commits the typed
+    // hiragana reading instead of the first prediction. Default on; turning
+    // it off restores submitting the focused prediction with Enter.
+    var enterCommitsReading: Boolean
+        get() { ensureLoaded(); return cachedEnterCommitsReading }
+        set(value) { cachedEnterCommitsReading = value; store.edit().putBoolean("enter_commits_reading", value).apply() }
     var correction: Boolean
         get() { ensureLoaded(); return cachedCorrection }
         set(value) { cachedCorrection = value; store.edit().putBoolean("correction", value).apply() }
     var learning: Boolean
         get() { ensureLoaded(); return cachedLearning }
         set(value) { cachedLearning = value; store.edit().putBoolean("learning", value).apply() }
+    // Keyboard-surface swipe probe (observation only). Default on for the
+    // on-device check; remove with the probe once the event route is known.
+    var swipeProbe: Boolean
+        get() { ensureLoaded(); return cachedSwipeProbe }
+        set(value) { cachedSwipeProbe = value; store.edit().putBoolean("swipe_probe", value).apply() }
+    // Keyboard-surface swipe cursor movement. Default on for the on-device
+    // check. Sensitivity is stored under the original key as a percent
+    // string ("50".."200"); the earlier "high"/"standard"/"low" values
+    // migrate on read (see SwipeStepPolicy.sensitivityPercent).
+    var swipeEnabled: Boolean
+        get() { ensureLoaded(); return cachedSwipeEnabled }
+        set(value) { cachedSwipeEnabled = value; store.edit().putBoolean("swipe_enabled", value).apply() }
+    val swipeSensitivityPercent: Int
+        get() { ensureLoaded(); return SwipeStepPolicy.sensitivityPercent(cachedSwipeSensitivity) }
+    fun setSwipeSensitivityPercent(percent: Int) {
+        val snapped = SwipeStepPolicy.sensitivityPercent(percent.toString())
+        cachedSwipeSensitivity = snapped.toString()
+        store.edit().putString("swipe_sensitivity", cachedSwipeSensitivity).apply()
+    }
+    // Velocity amplification for fast swipes: "none" / "weak" / "standard"
+    // / "strong", mapped to a maximum gain by SwipeStepPolicy.
+    var swipeAcceleration: String
+        get() { ensureLoaded(); return cachedSwipeAcceleration }
+        set(value) { cachedSwipeAcceleration = value; store.edit().putString("swipe_acceleration", value).apply() }
+    val swipeAccelerationGain: Float
+        get() { ensureLoaded(); return SwipeStepPolicy.accelerationGain(cachedSwipeAcceleration) }
     var toggle: String
         get() { ensureLoaded(); return cachedToggle }
         set(value) { cachedToggle = value; store.edit().putString("toggle", value).apply() }

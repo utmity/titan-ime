@@ -1,10 +1,10 @@
 package dev.utmity.titanime
 
 /**
- * Layout math for the expanded candidate grid and for revealing a selected
- * item inside a one-dimensional scroller (the candidate strip horizontally,
- * the grid vertically). Pure functions so the behaviour is unit-testable
- * without a device.
+ * Layout math for the unified candidate grid. The same grid is shown one row
+ * high when collapsed and at the full height when expanded; revealing a
+ * selected item scrolls its row vertically. Pure functions so the behaviour
+ * is unit-testable without a device.
  */
 internal object CandidateGrid {
     /** 3–4 columns: roughly one column per 110dp of available width. */
