@@ -41,7 +41,7 @@ class TitanImeService : InputMethodService() {
         if (key == null || key.startsWith("shortcut_") ||
             key in setOf("toggle", "clipboard_key", "transform_key"))
             shortcutProfile = preferences.shortcuts()
-        if (key == null || key == "toolbar_mode") refreshStrip()
+        if (key == null || key == "toolbar_mode" || key == "typo_correction") refreshStrip()
     }
     private var engine: MozcEngine? = null
     private var inputMode = InputMode.QWERTY
@@ -61,6 +61,8 @@ class TitanImeService : InputMethodService() {
     private val candidateViewPool = mutableListOf<TextView>()
     private var stripPlaceholderView: TextView? = null
     private var stripRawView: TextView? = null
+    private val stripTypoViews = mutableListOf<TextView>()
+    private var lastTypoCandidates: List<String> = emptyList()
     private var stripCommitView: TextView? = null
     private val candidateClickListener = View.OnClickListener { view ->
         val candidateId = view.tag as? Int ?: return@OnClickListener
@@ -95,6 +97,11 @@ class TitanImeService : InputMethodService() {
         (view.tag as? Int)?.let { submitExpanded(it) }
     }
     private val voice by lazy { VoiceInput(this) }
+    private val haasVoice by lazy { HaasVoiceInput(this) }
+    private var haasStatus: ((String) -> Unit)? = null
+    private var haasResult: ((String) -> Unit)? = null
+    private val voiceActive get() = voice.active || haasVoice.active
+    private fun cancelVoice() { voice.cancel(); haasVoice.cancel() }
     private var voiceStatus = ""
     private var inlineVisible = false
     private var transformIndex = 0
@@ -183,7 +190,7 @@ class TitanImeService : InputMethodService() {
 
     override fun onDestroy() {
         InputModeStatus.active = null
-        voice.cancel()
+        cancelVoice()
         preferences.changeListener = null
         clipboard.removePrimaryClipChangedListener(clipListener)
         super.onDestroy()
@@ -249,7 +256,7 @@ class TitanImeService : InputMethodService() {
     override fun onFinishInput() {
         InputModeStatus.active = null
         traceLifecycle { "finishInput" }
-        voice.cancel(); inlineVisible = false
+        cancelVoice(); inlineVisible = false
         panel = ""; inlineBatch?.cancel(); inlineBatch = null; supportPanel?.removeAllViews(); autofillRow?.removeAllViews()
         traceState { "finishInput" }
         currentInputConnection?.let { finishNumeric(it) }
@@ -310,8 +317,8 @@ class TitanImeService : InputMethodService() {
             panel = "" // Stop holding/refreshing an ephemeral clip when its panel is no longer visible.
             renderPanel()
         }
-        if (voice.active) voiceStatus = "画面が閉じられたため中止しました"
-        voice.cancel()
+        if (voiceActive) voiceStatus = "画面が閉じられたため中止しました"
+        cancelVoice()
         imeWindowVisible = false
         inlineBatch?.cancel(); inlineBatch = null; inlineVisible = false
         autofillRow?.removeAllViews()
@@ -378,8 +385,11 @@ class TitanImeService : InputMethodService() {
                 isFocusable = false
                 setPadding(dp(12), dp(12), dp(12), dp(12))
                 setOnClickListener {
-                    if (voice.active) { voice.cancel(); panel = ""; renderPanel() }
-                    else { panel = "voice"; renderPanel(); startVoice() }
+                    when {
+                        haasVoice.active -> haasVoice.stop(haasStatus ?: {}, haasResult ?: {})
+                        voiceActive -> { cancelVoice(); panel = ""; renderPanel() }
+                        else -> { panel = "voice"; renderPanel(); startVoice() }
+                    }
                 }
             }
             addView(microphoneButton, LinearLayout.LayoutParams(dp(48), -1))
@@ -391,7 +401,7 @@ class TitanImeService : InputMethodService() {
                 visibility = if (customImeSwitcherVisible) View.VISIBLE else View.GONE
             }
             addView(imeSwitcherButton, LinearLayout.LayoutParams(dp(48), -1))
-            menuButton = panelButton("…") { voice.cancel(); panel = if (panel == "menu") "" else "menu"; renderPanel() }.apply {
+            menuButton = panelButton("…") { cancelVoice(); panel = if (panel == "menu") "" else "menu"; renderPanel() }.apply {
                 contentDescription = "入力メニュー"
                 gravity = android.view.Gravity.CENTER
             }
@@ -428,7 +438,7 @@ class TitanImeService : InputMethodService() {
         inputGeneration++
         lastCompositionWriteAccepted = false
         traceLifecycle { "startInput restarting=$restarting package=${attribute?.packageName} type=${attribute?.inputType} field=${attribute?.fieldId} initialSelection=${attribute?.initialSelStart},${attribute?.initialSelEnd}" }
-        voice.cancel(); inlineVisible = false
+        cancelVoice(); inlineVisible = false
         panel = ""; inlineBatch?.cancel(); inlineBatch = null; supportPanel?.removeAllViews(); autofillRow?.removeAllViews()
         super.onStartInput(attribute, restarting)
         engine?.setLearning(preferences.learning)
@@ -496,7 +506,7 @@ class TitanImeService : InputMethodService() {
     override fun onUpdateSelection(oldSelStart: Int, oldSelEnd: Int, newSelStart: Int,
         newSelEnd: Int, candidatesStart: Int, candidatesEnd: Int) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
-        if (voice.active && (oldSelStart != newSelStart || oldSelEnd != newSelEnd)) { voice.cancel(); voiceStatus = "カーソル移動で中止しました"; renderPanel() }
+        if (voiceActive && (oldSelStart != newSelStart || oldSelEnd != newSelEnd)) { cancelVoice(); voiceStatus = "カーソル移動で中止しました"; renderPanel() }
         traceState { "selection old=$oldSelStart,$oldSelEnd new=$newSelStart,$newSelEnd composing=$candidatesStart,$candidatesEnd" }
         if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0 &&
             !directField && currentInputEditorInfo?.packageName == "dev.utmity.titanime.harness") {
@@ -571,7 +581,7 @@ class TitanImeService : InputMethodService() {
             "compose" -> preedit.isNotEmpty()
             "conversion" -> output.preedit.hasHighlightedPosition()
             else -> true
-        } || panel.isNotEmpty() || inlineVisible || voice.active
+        } || panel.isNotEmpty() || inlineVisible || voiceActive
         toolbarRow?.visibility = if (toolbarNeeded) View.VISIBLE else View.GONE
         toolbarSpacer?.visibility = if (toolbarNeeded) View.VISIBLE else View.GONE
         menuButton?.visibility = if (!directField || inlineVisible) View.VISIBLE else View.GONE
@@ -586,9 +596,16 @@ class TitanImeService : InputMethodService() {
         val state = CandidatePresentation.stripState(output, preedit, raw, japanese,
             directField, inlineVisible, panel == "candidates")
         expandButton?.apply { visibility = if (!directField && state.expandable) View.VISIBLE else View.GONE; text = if (panel == "candidates") "⌄" else "⌃"; contentDescription = if (panel == "candidates") "候補一覧を閉じる" else "候補一覧を開く" }
-        if (state != lastStripState) {
-            rebuildStrip(state)
+        // Dictionary-free typo guesses are noise for plausible romaji, so
+        // they only appear while the key trace itself looks mistyped and
+        // conversion has not started. Mozc candidate IDs are untouched.
+        val typo = if (preferences.typoCorrection && raw != null && raw.length >= 3 &&
+            !state.conversion && TypoCorrectionPolicy.isSuspicious(raw))
+            TypoCorrectionPolicy.corrections(raw, 3) else emptyList()
+        if (state != lastStripState || typo != lastTypoCandidates) {
+            rebuildStrip(state, typo)
             lastStripState = state
+            lastTypoCandidates = typo
             ensureStripFocusVisible(state)
         }
         if (panel == "candidates") {
@@ -600,7 +617,7 @@ class TitanImeService : InputMethodService() {
             renderPanel()
         }
         if (updateVisibility) {
-            if (!directField && toolbarNeeded && (preedit.isNotEmpty() || panel.isNotEmpty() || inlineVisible || voice.active)) {
+            if (!directField && toolbarNeeded && (preedit.isNotEmpty() || panel.isNotEmpty() || inlineVisible || voiceActive)) {
                 // The input-view flag can remain true after the IME window was
                 // hidden. It is not evidence that candidates are on screen.
                 if (!imeWindowVisible || !isInputViewShown || window?.window?.decorView?.isShown != true) requestShowSelf(0)
@@ -611,7 +628,7 @@ class TitanImeService : InputMethodService() {
 
     /** Rebuild the candidate row's children, reusing pooled TextViews. Only
      * called when the rendered state changed; see refreshStrip. */
-    private fun rebuildStrip(state: CandidatePresentation.StripState) {
+    private fun rebuildStrip(state: CandidatePresentation.StripState, typoCandidates: List<String>) {
         val row = candidateRow ?: return
         row.removeAllViews()
         stripFocusedView = null
@@ -659,6 +676,19 @@ class TitanImeService : InputMethodService() {
             rawView.text = "abc: ${state.raw}"
             rawView.contentDescription = "入力したローマ字で確定: ${state.raw}"
             row.addView(rawView)
+        }
+        typoCandidates.forEachIndexed { index, corrected ->
+            val view = if (index < stripTypoViews.size) stripTypoViews[index]
+                else panelButton("") {}.also { created ->
+                    created.setOnClickListener { clicked ->
+                        (clicked.tag as? String)?.let { applyTypoCorrection(it) }
+                    }
+                    stripTypoViews += created
+                }
+            view.tag = corrected
+            view.text = "もしかして：$corrected"
+            view.contentDescription = "ローマ字の訂正候補で置き換える: $corrected"
+            row.addView(view)
         }
         if (state.preedit.isNotEmpty() && !state.conversion) {
             val commitView = stripCommitView ?: TextView(this@TitanImeService).apply {
@@ -826,6 +856,30 @@ class TitanImeService : InputMethodService() {
         refreshStrip()
     }
 
+    /**
+     * Replace the composing romaji with a typo-correction candidate by
+     * restarting the Mozc session and replaying the corrected keys, the
+     * same reset [commitRawRomaji] uses. Only the final output is applied,
+     * so the editor sees a single composing-text replacement.
+     */
+    private fun applyTypoCorrection(corrected: String) {
+        if (!japanese || directField || preedit.isEmpty()) return
+        if (output.preedit.hasHighlightedPosition()) return
+        val raw = rawRomaji.candidate ?: return
+        if (corrected == raw || corrected.isEmpty() || corrected.any { it !in 'a'..'z' }) return
+        val ic = currentInputConnection ?: return
+        if (!synchronizeEditor(ic)) return
+        val mozc = engine ?: return
+        mozc.start()
+        rawRomaji.invalidate()
+        var result: Output? = null
+        for ((index, letter) in corrected.withIndex()) {
+            rawRomaji.append(letter, newComposition = index == 0)
+            result = mozc.key(MozcKey.newBuilder().setKeyCode(letter.code).build())
+        }
+        result?.let { applyOutput(ic, it) }
+    }
+
     private fun panelButton(label: String, action: () -> Unit) = TextView(this).apply {
         text = label; textSize = 16f; setTextColor(0xff202124.toInt())
         contentDescription = label
@@ -841,8 +895,8 @@ class TitanImeService : InputMethodService() {
     private fun updateVoiceButton() {
         microphoneButton?.apply {
             visibility = if (directField) View.GONE else View.VISIBLE
-            setImageResource(if (voice.active) R.drawable.ic_voice_stop else R.drawable.ic_voice)
-            contentDescription = if (voice.active) "音声入力を中止" else "音声入力"
+            setImageResource(if (voiceActive) R.drawable.ic_voice_stop else R.drawable.ic_voice)
+            contentDescription = if (voiceActive) "音声入力を中止" else "音声入力"
         }
     }
     private fun finishNumeric(ic: InputConnection) {
@@ -865,7 +919,7 @@ class TitanImeService : InputMethodService() {
 
     private fun changeInputMode(selected: InputMode, persist: Boolean = true) {
         if (selected == inputMode) return
-        voice.cancel()
+        cancelVoice()
         currentInputConnection?.let { ic ->
             if (inputMode.usesTwelveKeyTable || inputMode == InputMode.QWERTY) commitComposition(ic)
             else finishNumeric(ic)
@@ -893,7 +947,7 @@ class TitanImeService : InputMethodService() {
     private fun toggleLanguage() {
         if (inputMode != InputMode.QWERTY || directField || engine == null) return
         val ic = currentInputConnection ?: return
-        voice.cancel()
+        cancelVoice()
         if (japanese) commitComposition(ic)
         japanese = !japanese; preferences.japanese = japanese
         publishInputMode()
@@ -904,7 +958,7 @@ class TitanImeService : InputMethodService() {
         if (panel == "candidates") { panel = ""; renderPanel(); refreshStrip(updateVisibility = false); return }
         val candidates = CandidatePresentation.expanded(output)
         if (candidates.size < 2) return
-        voice.cancel()
+        cancelVoice()
         expandedIndex = candidates.indexOfFirst { it.id == CandidatePresentation.focusedId(output) }.coerceAtLeast(0)
         panel = "candidates"; renderPanel(); refreshStrip(updateVisibility = false)
     }
@@ -934,7 +988,29 @@ class TitanImeService : InputMethodService() {
         }
         val connection = currentInputConnection ?: return
         val generation = inputGeneration
-        voice.start(VoiceLanguagePolicy.primary(preferences.voiceLanguage, java.util.Locale.getDefault().toLanguageTag()), { message -> voiceStatus = message; if (panel == "voice") renderPanel() }, { text ->
+        val rerank = preferences.voiceCandidateRerank
+        // Committed text before the cursor, for on-device hypothesis
+        // re-ranking only; never sent to the recognition service. Any
+        // failure degrades to the recognizer's own order.
+        val context = if (rerank) try {
+            connection.getTextBeforeCursor(200, 0)?.toString() ?: ""
+        } catch (_: RuntimeException) { "" } else ""
+        if (preferences.voiceEngine == "haas" && haasVoice.ready()) {
+            val status: (String) -> Unit = { message -> voiceStatus = message; if (panel == "voice") renderPanel() }
+            val result: (String) -> Unit = { text ->
+                if (currentInputStarted && inputGeneration == generation && currentInputConnection === connection && !directField && imeWindowVisible) {
+                    connection.commitText(text, 1)
+                }
+                panel = ""; voiceStatus = ""; renderPanel()
+            }
+            haasStatus = status; haasResult = result
+            haasVoice.start(status, result)
+            return
+        }
+        if (preferences.voiceEngine == "haas") {
+            voiceStatus = "Haasモデル未取得のため認識サービスを使います（設定から取り込み）"
+        }
+        voice.start(VoiceLanguagePolicy.primary(preferences.voiceLanguage, java.util.Locale.getDefault().toLanguageTag()), context, rerank, { message -> voiceStatus = message; if (panel == "voice") renderPanel() }, { text ->
             if (currentInputStarted && inputGeneration == generation && currentInputConnection === connection && !directField && imeWindowVisible) {
                 connection.commitText(text, 1)
             }
@@ -1051,12 +1127,12 @@ class TitanImeService : InputMethodService() {
             }
             item("Titan IME設定") { startActivity(android.content.Intent(this, SettingsActivity::class.java).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
         } else if (panel == "voice" && !directField) {
-            item("認識サービスへ音声が送信される場合があります。Titanは音声を保存しません") { }
+            item(if (preferences.voiceEngine == "haas") "端末内Haasエンジンで認識します。音声は送信・保存されません" else "認識サービスへ音声が送信される場合があります。Titanは音声を保存しません") { }
             item(voiceStatus.ifEmpty { "音声入力" }) { }
-            if (!voice.active) {
+            if (!voiceActive) {
                 item("再度開始") { startVoice() }
             }
-            item("キャンセル") { voice.cancel(); panel = ""; renderPanel() }
+            item("キャンセル") { cancelVoice(); panel = ""; renderPanel() }
         } else if (panel == "candidates" && !directField) {
             val candidates = CandidatePresentation.expanded(output)
             val raw = if (preedit.isNotEmpty()) rawRomaji.candidate else null
@@ -1115,12 +1191,12 @@ class TitanImeService : InputMethodService() {
             }
         }
 
-        item("閉じる") { voice.cancel(); panel = ""; renderPanel() }
+        item("閉じる") { cancelVoice(); panel = ""; renderPanel() }
     }
 
     private fun handlePanel(event: KeyEvent, fn: Boolean): Boolean {
         if (panel.isEmpty()) return false
-        if (event.keyCode == KeyEvent.KEYCODE_ESCAPE || event.keyCode == KeyEvent.KEYCODE_BACK) { voice.cancel(); panel = ""; renderPanel(); return true }
+        if (event.keyCode == KeyEvent.KEYCODE_ESCAPE || event.keyCode == KeyEvent.KEYCODE_BACK) { cancelVoice(); panel = ""; renderPanel(); return true }
         if (directField) return false
         if (event.isCtrlPressed || event.isAltPressed || event.isMetaPressed) {
             panel = ""; renderPanel()
@@ -1361,7 +1437,7 @@ class TitanImeService : InputMethodService() {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         traceLifecycle { "keyDown press=${event.downTime} repeat=${event.repeatCount}" }
-        if (voice.active) { voice.cancel(); voiceStatus = ""; panel = ""; renderPanel() }
+        if (voiceActive) { cancelVoice(); voiceStatus = ""; panel = ""; renderPanel() }
         val consumed = handleKey(keyCode, event)
         traceLifecycle { "keyHandled press=${event.downTime} consumed=$consumed" }
         val key = packedKey(event.deviceId, keyCode)
