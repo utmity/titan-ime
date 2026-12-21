@@ -15,3 +15,4 @@ build-verification.log
 .local/
 app/src/main/jniLibs/
 app/src/main/assets/mozc.data
+native/haas/target/

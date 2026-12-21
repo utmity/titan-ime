@@ -90,8 +90,8 @@ protobuf {
 }
 val verifyMozcAssets by tasks.registering {
     doLast {
-        for (path in listOf("src/main/jniLibs/arm64-v8a/libmozc.so", "src/main/assets/mozc.data")) {
-            check(file(path).isFile) { "Missing $path. Build Mozc and run scripts/import-mozc.ps1 first." }
+        for (path in listOf("src/main/jniLibs/arm64-v8a/libmozc.so", "src/main/jniLibs/arm64-v8a/libhaas_android.so", "src/main/assets/mozc.data")) {
+            check(file(path).isFile) { "Missing $path. Build Mozc (scripts/import-mozc.ps1) and the Haas engine (native/haas/build_android_native.py) first." }
         }
     }
 }

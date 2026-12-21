@@ -20,6 +20,9 @@ internal class ImePreferences(context: Context) {
 
     private var loaded = false
     private var cachedVoiceLanguage = "auto"
+    private var cachedVoiceEngine = "system"
+    private var cachedVoiceCandidateRerank = true
+    private var cachedTypoCorrection = true
     private var cachedTransformKey = "t"
     private var cachedEditing = true
     private var cachedClipboardKey = "v"
@@ -64,6 +67,9 @@ internal class ImePreferences(context: Context) {
 
     private fun reload() {
         cachedVoiceLanguage = store.getString("voice_language", "auto") ?: "auto"
+        cachedVoiceEngine = store.getString("voice_engine", "system") ?: "system"
+        cachedVoiceCandidateRerank = store.getBoolean("voice_candidate_rerank", true)
+        cachedTypoCorrection = store.getBoolean("typo_correction", true)
         cachedTransformKey = store.getString("transform_key", "t") ?: "t"
         cachedEditing = store.getBoolean("editing", true)
         cachedClipboardKey = store.getString("clipboard_key", "v") ?: "v"
@@ -97,6 +103,9 @@ internal class ImePreferences(context: Context) {
         when (key) {
             null -> reload()
             "voice_language" -> cachedVoiceLanguage = store.getString(key, "auto") ?: "auto"
+            "voice_engine" -> cachedVoiceEngine = store.getString(key, "system") ?: "system"
+            "voice_candidate_rerank" -> cachedVoiceCandidateRerank = store.getBoolean(key, true)
+            "typo_correction" -> cachedTypoCorrection = store.getBoolean(key, true)
             "transform_key" -> cachedTransformKey = store.getString(key, "t") ?: "t"
             "editing" -> cachedEditing = store.getBoolean(key, true)
             "clipboard_key" -> cachedClipboardKey = store.getString(key, "v") ?: "v"
@@ -130,6 +139,16 @@ internal class ImePreferences(context: Context) {
     var voiceLanguage: String
         get() { ensureLoaded(); return cachedVoiceLanguage }
         set(value) { cachedVoiceLanguage = value; store.edit().putString("voice_language", value).apply() }
+    /** "system" (SpeechRecognizer) or "haas" (local Haas engine, model import required). */
+    var voiceEngine: String
+        get() { ensureLoaded(); return cachedVoiceEngine }
+        set(value) { cachedVoiceEngine = value; store.edit().putString("voice_engine", value).apply() }
+    var voiceCandidateRerank: Boolean
+        get() { ensureLoaded(); return cachedVoiceCandidateRerank }
+        set(value) { cachedVoiceCandidateRerank = value; store.edit().putBoolean("voice_candidate_rerank", value).apply() }
+    var typoCorrection: Boolean
+        get() { ensureLoaded(); return cachedTypoCorrection }
+        set(value) { cachedTypoCorrection = value; store.edit().putBoolean("typo_correction", value).apply() }
     var transformKey: String
         get() { ensureLoaded(); return cachedTransformKey }
         set(value) { cachedTransformKey = value; store.edit().putString("transform_key", value).apply() }

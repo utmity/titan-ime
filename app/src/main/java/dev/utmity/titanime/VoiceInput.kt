@@ -20,10 +20,15 @@ internal class VoiceInput(private val context: Context) {
         recognizer = null
         old?.cancel(); old?.destroy()
     }
-    fun start(language: String, status: (String) -> Unit, result: (String) -> Unit) =
-        startAttempt(language, android.os.Build.VERSION.SDK_INT >= 34, status, result)
+    /**
+     * [precedingText] is the committed text before the cursor, used only on
+     * device to re-rank recognition hypotheses when [rerank] is on; it is
+     * never sent to the recognition service.
+     */
+    fun start(language: String, precedingText: String, rerank: Boolean, status: (String) -> Unit, result: (String) -> Unit) =
+        startAttempt(language, precedingText, rerank, android.os.Build.VERSION.SDK_INT >= 34, status, result)
 
-    private fun startAttempt(language: String, automatic: Boolean, status: (String) -> Unit, result: (String) -> Unit) {
+    private fun startAttempt(language: String, precedingText: String, rerank: Boolean, automatic: Boolean, status: (String) -> Unit, result: (String) -> Unit) {
         cancel()
         if (!SpeechRecognizer.isRecognitionAvailable(context)) { status("音声認識サービスがありません"); return }
         val token = gate.token()
@@ -46,13 +51,16 @@ internal class VoiceInput(private val context: Context) {
                     val retry = gate.token()
                     retryPending = true
                     android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                        if (gate.accepts(retry)) startAttempt(language, false, status, result)
+                        if (gate.accepts(retry)) startAttempt(language, precedingText, rerank, false, status, result)
                     }, 300)
                 } else status("音声入力を終了しました（エラー $error）。再度開始できます")
             }
             override fun onResults(results: Bundle?) {
                 if (!gate.consume(token)) return
-                val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                val hypotheses = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.filter { it.isNotBlank() }.orEmpty()
+                val text = (if (rerank) VoiceCandidateRerankPolicy.rerank(hypotheses, precedingText) else hypotheses)
+                    .firstOrNull()
                 cancel()
                 if (!text.isNullOrBlank()) result(text) else status("認識結果がありません")
             }
@@ -70,6 +78,9 @@ internal class VoiceInput(private val context: Context) {
                 .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 .putExtra(RecognizerIntent.EXTRA_LANGUAGE, language)
                 .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                // Ask for several hypotheses so context re-ranking has a
+                // choice; services may still return only one.
+                .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
             if (automatic && android.os.Build.VERSION.SDK_INT >= 34) {
                 intent.putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_DETECTION, true)
                     .putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_SWITCH, RecognizerIntent.LANGUAGE_SWITCH_BALANCED)

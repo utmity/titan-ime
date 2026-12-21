@@ -12,6 +12,27 @@ class SettingsActivity : Activity() {
     private lateinit var mode: TextView
     private val preview get() = packageName == "dev.utmity.titanime.preview"
     private var page = SettingsPage.HOME
+    private var haasImportStatus: TextView? = null
+
+    @Deprecated("SAF import")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != HAAS_IMPORT_REQUEST || resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        haasImportStatus?.text = "Haasモデルを取り込み中…（サイズとSHA-256を照合）"
+        Thread {
+            val variant = try {
+                contentResolver.openInputStream(uri)?.use { HaasModelPolicy.importModel(filesDir, it) }
+            } catch (_: Exception) { null }
+            runOnUiThread {
+                haasImportStatus?.text = if (variant != null)
+                    "取り込み完了：${variant.title}。音声入力エンジンでHaasを選ぶと使えます"
+                else "取り込み失敗：Haas-ja-v1.5量子化モデルのファイルか確認してください"
+            }
+        }.start()
+    }
+
+    private companion object { const val HAAS_IMPORT_REQUEST = 4101 }
     private val modeChanged: () -> Unit = { updateMode() }
 
     override fun onCreate(state: Bundle?) {
@@ -151,7 +172,9 @@ class SettingsActivity : Activity() {
                 text("バーを隠している間も物理キーで入力できます。変換中やメニュー表示中は必要に応じてバーが現れます。")
                 choices("prediction", "入力中の予測候補", listOf("on" to "予測変換オン", "off" to "予測変換オフ"), if (preferences.prediction) "on" else "off") { preferences.prediction = it == "on" }
                 choices("correction", "Mozc標準の訂正候補（自動置換なし）", listOf("on" to "訂正候補オン", "off" to "訂正候補オフ"), if (preferences.correction) "on" else "off") { preferences.correction = it == "on" }
-                text("訂正オンでは濁点・半濁点・小書きかなの違いも候補検索に含めます。元の読みは「そのまま」で確定できます。一般的な脱字や隣接キーの打ち間違いには未対応です。")
+                text("訂正オンでは濁点・半濁点・小書きかなの違いも候補検索に含めます。元の読みは「そのまま」で確定できます。")
+                choices("typo_correction", "ローマ字の打ち間違い候補（自動置換なし）", listOf("on" to "打ち間違い候補オン", "off" to "打ち間違い候補オフ"), if (preferences.typoCorrection) "on" else "off") { preferences.typoCorrection = it == "on" }
+                text("ローマ字の形が崩れているとき、または変換候補に漢字が出ていないときに、候補バーへ「もしかして：…」を最大3件出します。タップすると入力中のローマ字をその候補で置き換えます。")
                 choices("learning", "端末内の変換学習", listOf("on" to "変換学習オン", "off" to "変換学習オフ"), if (preferences.learning) "on" else "off") { preferences.learning = it == "on" }
                 button("ユーザー辞書") { startActivity(Intent(this, UserDictionaryActivity::class.java)) }
                 shortcutButton("history", "クリップボード履歴")
@@ -165,8 +188,18 @@ class SettingsActivity : Activity() {
                     android.app.AlertDialog.Builder(this).setMessage("ピン留めを含む保存済み履歴を削除しますか？")
                         .setNegativeButton("キャンセル", null).setPositiveButton("削除") { _, _ -> history.clear() }.show()
                 }
+                choices("voice_engine", "音声入力エンジン", listOf("system" to "認識サービス（標準）", "haas" to "Haas（端末内・要モデル取り込み）"), preferences.voiceEngine) { preferences.voiceEngine = it }
+                val haasInstalled = HaasModelPolicy.installed(filesDir)
+                haasImportStatus = text(if (haasInstalled != null) "Haasモデル取得済み：${haasInstalled.first.title}" else "Haasモデル未取得。Haas-ja-v1.5量子化版（.safetensors）をファイルから取り込んでください")
+                button("Haasモデルファイルを取り込む") {
+                    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("*/*")
+                    startActivityForResult(intent, HAAS_IMPORT_REQUEST)
+                }
                 choices("voice_language", "音声認識の優先言語", listOf("auto" to "自動（端末の言語を基準）", "ja" to "日本語優先", "en" to "英語優先"), preferences.voiceLanguage) { preferences.voiceLanguage = it }
-                text("対応サービスでは日英を自動切替。音声が端末の認識サービスへ送信される場合があります。")
+                choices("voice_candidate_rerank", "音声候補の文脈順位付け", listOf("on" to "文脈順位付けオン", "off" to "文脈順位付けオフ（認識サービスの順序）"), if (preferences.voiceCandidateRerank) "on" else "off") { preferences.voiceCandidateRerank = it == "on" }
+                text("対応サービスでは日英を自動切替。音声が端末の認識サービスへ送信される場合があります。文脈順位付けではカーソル前の確定済みテキストを端末内でのみ候補の並べ替えに使い、認識サービスへは送信しません。")
                 button("Androidの自動入力設定") {
                     val request = Intent(android.provider.Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE)
                         .setData(android.net.Uri.parse("package:$packageName"))
