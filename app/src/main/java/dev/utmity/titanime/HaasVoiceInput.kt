@@ -1,5 +1,6 @@
 package dev.utmity.titanime
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -35,6 +36,9 @@ internal class HaasVoiceInput(private val context: Context) {
     fun ready(): Boolean =
         HaasNative.available && HaasModelPolicy.installed(context.filesDir) != null
 
+    // Caller (TitanImeService) checks RECORD_AUDIO before starting; lint
+    // cannot see across that boundary.
+    @SuppressLint("MissingPermission")
     fun start(status: (String) -> Unit, result: (String) -> Unit) {
         cancel()
         val installed = HaasModelPolicy.installed(context.filesDir)
@@ -83,17 +87,26 @@ internal class HaasVoiceInput(private val context: Context) {
                 while (recording) {
                     val read = recorder.read(chunk, 0, chunk.size)
                     if (read <= 0) break
-                    synchronized(this) {
-                        if (sampleCount + read > samples.size) {
-                            if (samples.size >= SAMPLE_RATE * MAX_SECONDS) {
-                                recording = false
-                                main.post { if (gate.accepts(token)) stop(status, result) }
-                                break
+                    val full = synchronized(this) {
+                        if (sampleCount + read > samples.size &&
+                            samples.size >= SAMPLE_RATE * MAX_SECONDS
+                        ) {
+                            true
+                        } else {
+                            if (sampleCount + read > samples.size) {
+                                samples = samples.copyOf(
+                                    minOf(samples.size * 2, SAMPLE_RATE * MAX_SECONDS),
+                                )
                             }
-                            samples = samples.copyOf(minOf(samples.size * 2, SAMPLE_RATE * MAX_SECONDS))
+                            chunk.copyInto(samples, sampleCount, 0, read)
+                            sampleCount += read
+                            false
                         }
-                        chunk.copyInto(samples, sampleCount, 0, read)
-                        sampleCount += read
+                    }
+                    if (full) {
+                        recording = false
+                        main.post { if (gate.accepts(token)) stop(status, result) }
+                        break
                     }
                 }
             } catch (_: Exception) {
