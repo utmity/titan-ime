@@ -597,10 +597,12 @@ class TitanImeService : InputMethodService() {
             directField, inlineVisible, panel == "candidates")
         expandButton?.apply { visibility = if (!directField && state.expandable) View.VISIBLE else View.GONE; text = if (panel == "candidates") "⌄" else "⌃"; contentDescription = if (panel == "candidates") "候補一覧を閉じる" else "候補一覧を開く" }
         // Dictionary-free typo guesses are noise for plausible romaji, so
-        // they only appear while the key trace itself looks mistyped and
-        // conversion has not started. Mozc candidate IDs are untouched.
+        // they only appear while the key trace looks mistyped or Mozc has
+        // no kanji candidate for it, and conversion has not started.
+        // Mozc candidate IDs are untouched.
         val typo = if (preferences.typoCorrection && raw != null && raw.length >= 3 &&
-            !state.conversion && TypoCorrectionPolicy.isSuspicious(raw))
+            !state.conversion && TypoCorrectionPolicy.shouldDisplay(
+                raw, CandidatePresentation.candidates(output).map { it.value }))
             TypoCorrectionPolicy.corrections(raw, 3) else emptyList()
         if (state != lastStripState || typo != lastTypoCandidates) {
             rebuildStrip(state, typo)
@@ -671,12 +673,6 @@ class TitanImeService : InputMethodService() {
             if (state.focusedId == candidate.id) stripFocusedView = view
             row.addView(view)
         }
-        if (state.raw != null) {
-            val rawView = stripRawView ?: panelButton("") { commitRawRomaji() }.also { stripRawView = it }
-            rawView.text = "abc: ${state.raw}"
-            rawView.contentDescription = "入力したローマ字で確定: ${state.raw}"
-            row.addView(rawView)
-        }
         typoCandidates.forEachIndexed { index, corrected ->
             val view = if (index < stripTypoViews.size) stripTypoViews[index]
                 else panelButton("") {}.also { created ->
@@ -689,6 +685,12 @@ class TitanImeService : InputMethodService() {
             view.text = "もしかして：$corrected"
             view.contentDescription = "ローマ字の訂正候補で置き換える: $corrected"
             row.addView(view)
+        }
+        if (state.raw != null) {
+            val rawView = stripRawView ?: panelButton("") { commitRawRomaji() }.also { stripRawView = it }
+            rawView.text = "abc: ${state.raw}"
+            rawView.contentDescription = "入力したローマ字で確定: ${state.raw}"
+            row.addView(rawView)
         }
         if (state.preedit.isNotEmpty() && !state.conversion) {
             val commitView = stripCommitView ?: TextView(this@TitanImeService).apply {

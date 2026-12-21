@@ -134,8 +134,7 @@ internal class HaasVoiceInput(private val context: Context) {
         executor.execute {
             val text = try {
                 if (modelPath == null || !ensureModelLoaded(modelPath)) null
-                else JSONObject(HaasNative.nativeTranscribePcm16(captured))
-                    .takeIf { it.optBoolean("ok") }?.optString("text")
+                else transcribeSegments(captured)
             } catch (_: Exception) {
                 null
             }
@@ -145,6 +144,24 @@ internal class HaasVoiceInput(private val context: Context) {
                 if (!text.isNullOrBlank()) result(text) else status("認識結果がありません")
             }
         }
+    }
+
+    /**
+     * Transcribes the capture the way the standalone Haas Voice app does:
+     * silence-trimmed, pause-split segments (see [HaasSegmentPolicy])
+     * instead of the raw recording, joined in order. Segment texts are
+     * trimmed and concatenated without a separator, matching how the
+     * standalone app commits successive segments.
+     */
+    private fun transcribeSegments(captured: ShortArray): String? {
+        val segments = HaasSegmentPolicy.segments(captured)
+        if (segments.isEmpty()) return null
+        val parts = segments.mapNotNull { segment ->
+            JSONObject(HaasNative.nativeTranscribePcm16(segment))
+                .takeIf { it.optBoolean("ok") }?.optString("text")?.trim()
+                ?.takeIf { it.isNotEmpty() }
+        }
+        return parts.joinToString("").takeIf { it.isNotEmpty() }
     }
 
     fun cancel() {

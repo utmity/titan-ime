@@ -174,7 +174,7 @@ class SettingsActivity : Activity() {
                 choices("correction", "Mozc標準の訂正候補（自動置換なし）", listOf("on" to "訂正候補オン", "off" to "訂正候補オフ"), if (preferences.correction) "on" else "off") { preferences.correction = it == "on" }
                 text("訂正オンでは濁点・半濁点・小書きかなの違いも候補検索に含めます。元の読みは「そのまま」で確定できます。")
                 choices("typo_correction", "ローマ字の打ち間違い候補（自動置換なし）", listOf("on" to "打ち間違い候補オン", "off" to "打ち間違い候補オフ"), if (preferences.typoCorrection) "on" else "off") { preferences.typoCorrection = it == "on" }
-                text("母音の脱字などでローマ字の形が崩れているときだけ、候補バーに「もしかして：…」を最大3件出します。タップすると入力中のローマ字をその候補で置き換えます。")
+                text("ローマ字の形が崩れているとき、または変換候補に漢字が出ていないときに、候補バーへ「もしかして：…」を最大3件出します。タップすると入力中のローマ字をその候補で置き換えます。")
                 choices("learning", "端末内の変換学習", listOf("on" to "変換学習オン", "off" to "変換学習オフ"), if (preferences.learning) "on" else "off") { preferences.learning = it == "on" }
                 button("ユーザー辞書") { startActivity(Intent(this, UserDictionaryActivity::class.java)) }
                 shortcutButton("history", "クリップボード履歴")

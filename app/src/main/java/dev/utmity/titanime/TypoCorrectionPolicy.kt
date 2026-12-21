@@ -145,6 +145,23 @@ internal object TypoCorrectionPolicy {
         return penalty(source) > 0
     }
 
+    /**
+     * Whether the strip should show corrections for [input] given Mozc's
+     * current candidate values. The structural gate alone misses the most
+     * common Titan typos — a dropped ん/っ or an adjacent-key hit usually
+     * leaves perfectly plausible romaji (kaji, katakama) — so display also
+     * opens when Mozc itself looks stuck: no candidate contains kanji,
+     * meaning conversion found nothing better than kana/ASCII echoes of a
+     * reading of at least four letters. Correct input that converts to a
+     * kanji candidate stays undecorated.
+     */
+    fun shouldDisplay(input: String, candidateValues: List<String>): Boolean {
+        val source = normalize(input) ?: return false
+        if (penalty(source) > 0) return true
+        if (source.length < 4) return false
+        return candidateValues.none { value -> value.any { it in '一'..'鿿' } }
+    }
+
     /** Romaji implausibility; 0 is an ordinary spelling. Exposed for tests. */
     fun penalty(source: String): Int {
         var penalty = 0
